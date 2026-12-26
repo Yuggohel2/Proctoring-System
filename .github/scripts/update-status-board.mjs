@@ -123,8 +123,10 @@ async function main() {
     const reviews = await gh(`/repos/${OWNER}/${NAME}/pulls/${pr.number}/reviews?per_page=100`);
     const latestReviewByUser = new Map();
     for (const r of reviews) {
+      const login = r.user?.login || 'unknown';
+      if (r.user?.type === 'Bot' || login.endsWith('[bot]')) continue;
       if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED' || r.state === 'DISMISSED') {
-        latestReviewByUser.set(r.user?.login || 'unknown', r.state);
+        latestReviewByUser.set(login, r.state);
       }
     }
     const reviewStates = [...latestReviewByUser.values()];
@@ -168,13 +170,16 @@ async function main() {
     const milestone = parseMilestone(issue);
 
     const linkedPrs = prStatuses.filter((pr) => {
-      if (pr.referencedIssues.has(issue.number)) return true;
+      if (pr.referencedIssues.size > 0) {
+        return pr.referencedIssues.has(issue.number);
+      }
+      if (owners.length !== 1) return false;
+      const owner = owners[0];
+      const ms = milestone.toLowerCase();
       const branchLower = pr.branch.toLowerCase();
-      return owners.some(
-        (o) =>
-          branchLower.startsWith(`feat/${o}-${milestone.toLowerCase()}`) ||
-          branchLower.startsWith(`feat/${o}-${milestone.toLowerCase().replace(/[ab]$/, '')}`),
-      );
+      if (branchLower.startsWith(`feat/${owner}-${ms}`)) return true;
+      if (ms === 'm1a' && branchLower.startsWith(`feat/${owner}-m1`)) return true;
+      return false;
     });
 
     let computedStatus;
