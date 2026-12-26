@@ -531,7 +531,7 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
       });
       expect(rTraversal.statusCode).toBe(400);
 
-      // 5) Valid WebP succeeds and is stored encrypted (no RIFF....WEBP header on disk)
+      // 5) Valid WebP with spoofed 1970 capturedAt is clamped to server bounds (immune to premature DPDP expiry)
       const rValid = await stack.app.inject({
         method: 'PUT',
         url: '/api/attempts/att-sec/evidence',
@@ -539,14 +539,22 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
           reason: 'multi_face',
           priorityRank: 2,
           frameWebpBase64: MINIMAL_VALID_WEBP.toString('base64'),
-          capturedAt: now,
+          capturedAt: 1, // Attempted backdate to year 1970 to trigger immediate DPDP purge
         },
       });
       expect(rValid.statusCode).toBe(200);
+      const savedAssetId = rValid.json().assetId as string;
       const filesOnDisk = await fsPromises.readdir(stack.tmpDir);
       expect(filesOnDisk).toHaveLength(1);
       const rawBytes = await fsPromises.readFile(path.join(stack.tmpDir, filesOnDisk[0]!));
       expect(rawBytes.subarray(0, 4).toString('ascii')).not.toBe('RIFF');
+
+      // Running DPDP purge immediately must NOT delete the backdated-capturedAt evidence
+      const cron = createDpdpPurgeCron({ evidenceStorage: stack.evidenceStorage });
+      const purgeRes = await cron.runOnce(now + 60_000);
+      expect(purgeRes!.purgedAssets).toBe(0);
+      const stillReadable = await stack.evidenceStorage.readDecryptedEvidence(savedAssetId);
+      expect(stillReadable.webpBuffer.equals(MINIMAL_VALID_WEBP)).toBe(true);
     } finally {
       await stack.app.close();
       stack.sqlite.close();
@@ -674,6 +682,79 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
 
       // audit_actions preserved intact
       expect(stack.db.select().from(auditActions).all()).toHaveLength(1);
+    } finally {
+      await stack.app.close();
+      stack.sqlite.close();
+    }
+  });
+
+  it('Hardening: blocks client severity downgrade on HARD events, server-only event forgery, and HARD cohort dampener abuse', async () => {
+    const stack = await createRealTestStack({ attemptStatus: 'IN_PROGRESS' });
+    try {
+      const now = stack.getNow();
+      const n1 = stack.nonceStore.issueNonce('att-sec');
+
+      // Tampered client attempts to:
+      // 1) Downgrade multi_face from HARD -> INFO
+      // 2) Forge a server-only event (erp_enrollment_mismatch)
+      // 3) Send event seq=50 while heartbeat seq=1 (must NOT poison heartbeat seq=2)
+      const hb1 = await stack.app.inject({
+        method: 'POST',
+        url: '/api/attempts/att-sec/heartbeat',
+        payload: {
+          seq: 1,
+          challengeNonce: n1,
+          events: [
+            {
+              seq: 50,
+              eventType: 'multi_face',
+              severity: 'INFO', // Tampered downgrade!
+              clientStartTs: now,
+              clientEndTs: now + 4500,
+              durationMs: 4500,
+              peakConfidence: 0.99,
+              rawMetrics: {},
+            },
+            {
+              seq: 51,
+              eventType: 'erp_enrollment_mismatch', // Server-only forgery!
+              severity: 'INFO',
+              clientStartTs: now,
+              clientEndTs: now,
+              durationMs: 0,
+              peakConfidence: 1,
+              rawMetrics: {},
+            },
+          ],
+        },
+      });
+      expect(hb1.statusCode).toBe(200);
+
+      // Next heartbeat seq=2 MUST still succeed even though event.seq was 50/51
+      const hb2 = await stack.app.inject({
+        method: 'POST',
+        url: '/api/attempts/att-sec/heartbeat',
+        payload: {
+          seq: 2,
+          challengeNonce: hb1.json().nextChallengeNonce,
+          events: [],
+        },
+      });
+      expect(hb2.statusCode).toBe(200);
+
+      const stored = stack.sqlite
+        .prepare(
+          `SELECT event_type AS eventType, severity, is_correlated_artifact AS isCorrelated
+           FROM violation_events WHERE attempt_id = ?`,
+        )
+        .all('att-sec') as Array<{ eventType: string; severity: string; isCorrelated: number }>;
+
+      // Server-only event forgery dropped; multi_face forced to HARD and never dampened
+      expect(stored).toHaveLength(1);
+      expect(stored[0]!.eventType).toBe('multi_face');
+      expect(stored[0]!.severity).toBe('HARD');
+      expect(stored[0]!.isCorrelated).toBe(0);
+      expect(stack.evaluateAttempt('att-sec').triageBucket).toBe('RED');
     } finally {
       await stack.app.close();
       stack.sqlite.close();

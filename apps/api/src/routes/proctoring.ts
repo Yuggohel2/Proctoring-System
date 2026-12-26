@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
-import { and, desc, eq } from 'drizzle-orm';
+import fsPromises from 'node:fs/promises';
+import path from 'node:path';
+import { and, eq } from 'drizzle-orm';
 import type { FastifyPluginAsync, preHandlerHookHandler } from 'fastify';
 import {
   AccommodationFlagsSchema,
@@ -41,6 +43,34 @@ export interface ProctoringRoutesOptions {
 }
 
 const PATH_TRAVERSAL_PATTERN = /(?:^|[\\/])\.\.(?:[\\/]|$)|[\\/]/;
+
+/** Only environmental/network SOFT events may ever be dampened by the cohort correlation ring. */
+const CORRELATION_DAMPENABLE_EVENTS = new Set([
+  'network_drop',
+  'audio_visual_speech',
+  'head_away',
+  'face_missing',
+]);
+
+/** Server-authoritative event types that a client heartbeat is NEVER allowed to forge. */
+const SERVER_ONLY_EVENT_TYPES = new Set([
+  'erp_enrollment_mismatch',
+  'erp_low_confidence_match',
+  'server_spot_check_fail',
+  'concurrent_session_detected',
+  'liveness_luminance_low_delta',
+]);
+
+/** Client event types that MUST always be stored as HARD regardless of client-claimed severity. */
+const MANDATORY_HARD_CLIENT_EVENTS = new Set([
+  'identity_mismatch',
+  'static_or_looped_video',
+  'multi_face',
+  'camera_device_switched',
+  'automation_driver_detected',
+  'dom_tamper_watermark_removed',
+  'blur_then_external_paste',
+]);
 
 function hasPathTraversal(value: string): boolean {
   return PATH_TRAVERSAL_PATTERN.test(value) || value.includes('\0');
@@ -142,6 +172,24 @@ function parseAccommodationsSafe(rawJson: string | null | undefined) {
   }
 }
 
+async function cleanupOrphanedEvidenceAsset(
+  sqlite: SqliteConnection,
+  evidenceDir: string,
+  assetId: string,
+): Promise<void> {
+  const row = sqlite
+    .prepare(`SELECT storage_key AS storageKey FROM evidence_assets WHERE id = ?`)
+    .get(assetId) as { storageKey?: string } | undefined;
+  sqlite.prepare(`DELETE FROM evidence_assets WHERE id = ?`).run(assetId);
+  if (row?.storageKey && /^[0-9a-f-]{36}$/i.test(row.storageKey)) {
+    const baseDir = path.resolve(evidenceDir);
+    const fullPath = path.resolve(baseDir, `${row.storageKey}.enc`);
+    if (fullPath.startsWith(baseDir + path.sep)) {
+      await fsPromises.unlink(fullPath).catch(() => {});
+    }
+  }
+}
+
 /**
  * Owned by Nisharg — M1/M2:
  *   POST /api/attempts/:id/enroll
@@ -184,24 +232,11 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
   const enrollPreHandlers = opts.enrollPreHandlers ?? basePreHandlers;
 
   const enrollRetries = new Map<string, number>();
+  // Tracks strictly monotonic heartbeat sequence numbers (separate from per-event seqs)
   const lastHeartbeatSeq = new Map<string, number>();
 
   function getLastAcceptedHeartbeatSeq(attemptId: string): number {
-    const cached = lastHeartbeatSeq.get(attemptId);
-    if (cached !== undefined) return cached;
-
-    // Restart-safe recovery from SQLite: recover highest positive CLIENT seq
-    const maxRow = db
-      .select({ seq: violationEvents.seq })
-      .from(violationEvents)
-      .where(and(eq(violationEvents.attemptId, attemptId), eq(violationEvents.source, 'CLIENT')))
-      .orderBy(desc(violationEvents.seq))
-      .limit(1)
-      .get();
-
-    const recovered = maxRow && maxRow.seq > 0 ? maxRow.seq : 0;
-    lastHeartbeatSeq.set(attemptId, recovered);
-    return recovered;
+    return lastHeartbeatSeq.get(attemptId) ?? 0;
   }
 
   // 1) POST /api/attempts/:id/enroll
@@ -286,6 +321,13 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
       }
 
       const now = nowFn();
+      if (now >= exam.endsAt) {
+        return reply.code(409).send({
+          error: ERROR_CODES.INVALID_STATE_TRANSITION,
+          message: 'Exam window has already closed',
+        });
+      }
+
       const savedAsset = await evidenceStorage.saveEncryptedEvidence({
         attemptId,
         kind: 'ENROLLMENT',
@@ -366,6 +408,8 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
       commitEnroll.immediate();
 
       if (!transitioned) {
+        // Remove orphaned evidence_assets row and .enc blob from the losing concurrent enroll
+        await cleanupOrphanedEvidenceAsset(sqlite, env.EVIDENCE_DIR, savedAsset.assetId);
         return reply.code(409).send({
           error: ERROR_CODES.INVALID_STATE_TRANSITION,
           message: 'Attempt was already enrolled concurrently',
@@ -454,10 +498,12 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
         });
       }
 
-      // 3) Update in-memory 10s cohort correlation ring
+      // 3) Update in-memory 10s cohort correlation ring (only dampenable environmental/network events)
       cohortRing.recordHeartbeat(attempt.examId, attemptId, now);
       for (const ev of events) {
-        cohortRing.recordEvent(attempt.examId, attemptId, ev.eventType, now);
+        if (CORRELATION_DAMPENABLE_EVENTS.has(ev.eventType)) {
+          cohortRing.recordEvent(attempt.examId, attemptId, ev.eventType, now);
+        }
       }
 
       const minTs = attempt.startedAt ?? attempt.consentAcceptedAt;
@@ -473,14 +519,24 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
           .all().length;
 
         const remainingQuota = Math.max(0, SCORING_CONFIG_V1.maxEventsPerAttempt - existingCount);
-        const acceptedEvents = events.slice(0, remainingQuota);
+        const acceptedEvents = events
+          .filter((ev) => !SERVER_ONLY_EVENT_TYPES.has(ev.eventType))
+          .slice(0, remainingQuota);
 
         for (const ev of acceptedEvents) {
           const clampedStart = Math.max(minTs, Math.min(maxTs, ev.clientStartTs));
           const clampedEnd = Math.max(clampedStart, Math.min(maxTs, ev.clientEndTs));
           // Strict duration clamp: cannot exceed clamped [start, end] span (prevents duration spoofing)
           const clampedDuration = Math.max(0, Math.min(ev.durationMs, clampedEnd - clampedStart));
-          const isCorrelated = cohortRing.isCorrelatedArtifact(attempt.examId, ev.eventType, now);
+          // Prevent tampered clients from downgrading mandatory HARD events to SOFT/INFO
+          const authoritativeSeverity = MANDATORY_HARD_CLIENT_EVENTS.has(ev.eventType)
+            ? 'HARD'
+            : ev.severity;
+          // Never allow colluding students to dampen HARD cheating events via cohort ring
+          const isCorrelated =
+            authoritativeSeverity !== 'HARD' &&
+            CORRELATION_DAMPENABLE_EVENTS.has(ev.eventType) &&
+            cohortRing.isCorrelatedArtifact(attempt.examId, ev.eventType, now);
 
           db.insert(violationEvents)
             .values({
@@ -489,7 +545,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
               seq: ev.seq,
               source: 'CLIENT',
               eventType: ev.eventType,
-              severity: ev.severity,
+              severity: authoritativeSeverity,
               clientStartTs: clampedStart,
               clientEndTs: clampedEnd,
               serverReceivedAt: now,
@@ -720,6 +776,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
         .immediate();
 
       if (!updated) {
+        await cleanupOrphanedEvidenceAsset(sqlite, env.EVIDENCE_DIR, savedAsset.assetId);
         return reply.code(409).send({
           error: ERROR_CODES.CONFLICT,
           message: 'Spot-check was already processed concurrently',
@@ -794,6 +851,12 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
         }
       }
 
+      const now = nowFn();
+      const minCaptureTs = attempt.startedAt ?? attempt.consentAcceptedAt;
+      // Clamp client capturedAt to [startedAt, now + 5_000] so an attacker cannot backdate
+      // capturedAt to 1970 and trigger premature DPDP 30-day evidence expiration!
+      const safeCapturedAt = Math.max(minCaptureTs, Math.min(now + 5_000, parsed.data.capturedAt));
+
       try {
         const saved = await evidenceStorage.saveEncryptedEvidence({
           attemptId,
@@ -802,7 +865,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
           priorityRank: parsed.data.priorityRank,
           reason: parsed.data.reason,
           webpBuffer: decoded.buffer,
-          capturedAt: parsed.data.capturedAt,
+          capturedAt: safeCapturedAt,
         });
 
         return reply.code(200).send(saved);

@@ -239,6 +239,7 @@ export class SpotCheckScheduler {
     const { attemptId, startedAt, endsAt, serverMeanLuma, nowMs } = params;
 
     if (nowMs >= endsAt) {
+      this.schedules.delete(attemptId);
       return undefined;
     }
 
