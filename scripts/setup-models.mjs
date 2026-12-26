@@ -19,9 +19,9 @@ const CI_FIXTURES_ONLY = process.argv.includes('--ci-fixtures-only');
 const MODELS = [
   {
     name: 'face_landmarker.task',
-    url: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task',
+    url: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
     destinations: [path.join(ROOT, 'apps/web/public/ml/face_landmarker.task')],
-    expectedSha256: null, // Pin after first verified Phase 0 download
+    expectedSha256: '64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff',
   },
   {
     name: 'face_recognition_sface_2021dec_int8.onnx',
@@ -30,19 +30,19 @@ const MODELS = [
       path.join(ROOT, 'apps/web/public/ml/face_recognition_sface_2021dec_int8.onnx'),
       path.join(ROOT, 'apps/api/models/face_recognition_sface_2021dec_int8.onnx'),
     ],
-    expectedSha256: null, // Pin after first verified Phase 0 download
+    expectedSha256: '2b0e941e6f16cc048c20aee0c8e31f569118f65d702914540f7bfdc14048d78a',
   },
   {
     name: 'face_detection_yunet_2023mar.onnx',
     url: 'https://github.com/opencv/opencv_zoo/raw/refs/heads/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx',
     destinations: [path.join(ROOT, 'apps/api/models/face_detection_yunet_2023mar.onnx')],
-    expectedSha256: null, // Pin after first verified Phase 0 download
+    expectedSha256: '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4',
   },
   {
     name: 'silero_vad.onnx',
     url: 'https://github.com/snakers4/silero-vad/raw/refs/heads/master/src/silero_vad/data/silero_vad.onnx',
     destinations: [path.join(ROOT, 'apps/web/public/ml/silero_vad.onnx')],
-    expectedSha256: null, // Pin after first verified Phase 0 download
+    expectedSha256: 'f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31',
   },
 ];
 

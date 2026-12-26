@@ -4,9 +4,10 @@
 
 ## 1. Identity & Scope Gate (First Step of Every Task)
 Before editing any file, confirm:
-1. **Which team member you represent:** `Yug`, `Nisharg`, `Mitansh`, `Samiya`, or `Karan`.
-2. **Which milestone you are executing:** `M0`, `M1`, `M2`, or `M3`.
-3. **Current Git branch:** Must be `feat/<name>-m<n>-<slug>` branched from `main`. **Never push directly to `main`.**
+1. **Sync from GitHub first:** Before reading the plan or starting any task, run `git fetch origin main` and `git pull --rebase origin main` so you always read the latest `part1_prototype_implementation_plan.md`, `AGENTS.md`, and frozen contracts directly from GitHub (never use stale or manually pasted copies).
+2. **Which team member you represent:** `Yug`, `Nisharg`, `Mitansh`, `Samiya`, or `Karan`.
+3. **Which milestone you are executing:** `M0`, `M1`, `M2`, or `M3`.
+4. **Current Git branch:** Must be `feat/<name>-m<n>-<slug>` branched from `main`. **Never push directly to `main`.**
 
 If the user did not specify their name or milestone, **ask before editing files**.
 
@@ -20,6 +21,7 @@ Do **not** modify these paths unless you are **Yug** working on a dedicated Lead
 - `scripts/setup-models.mjs`
 - `.github/**`
 - `AGENTS.md`
+- `part1_prototype_implementation_plan.md`
 
 For independent 5-city local development before M1 merges:
 - Run `pnpm install && pnpm setup:models` once after cloning to fetch identical SHA-256-verified ML weights and sample face fixtures.

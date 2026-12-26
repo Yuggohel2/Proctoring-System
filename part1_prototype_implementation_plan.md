@@ -247,7 +247,7 @@ PRAGMA foreign_keys = ON;
    * **Runtime Ordering Invariant:** Assert `eye0.x < eye1.x` and `mouth0.x < mouth1.x` before solving Umeyama (if mirrored input slips through, reject/swap deterministically and log diagnostic warning).
    * Canonical SFace `112×112` target coordinates (viewer-left to viewer-right):
      `[(38.2946, 51.6963), (73.5318, 51.5014), (56.0252, 71.7366), (41.5493, 92.3655), (70.7299, 92.2041)]`.
-   * Compute optimal 2×3 similarity transform `(scale, cosθ, sinθ, tx, ty)` via closed-form Umeyama least-squares (`packages/shared/src/math/umeyama.ts`) and warp onto `112×112` `OffscreenCanvas` (client) or bilinear-resample raw BGR buffer (server `sharp`).
+   * Compute optimal 2×3 similarity transform `(scale, cosθ, sinθ, tx, ty)` via closed-form Umeyama least-squares (`packages/shared/src/math/umeyama.ts`) and warp onto `112×112` `OffscreenCanvas` (client) or bilinear-resample raw RGB buffer (server `sharp`), feeding SFace as `[1, 3, 112, 112]` `float32` NCHW **RGB `[0, 255]`** (matching OpenCV `FaceRecognizerSF::feature` `swapRB=true`; YuNet still expects BGR `[0, 255]`).
 3. **Server YuNet Raw ONNX Decoder (`face_detection_yunet_2023mar.onnx`):**
    * Letterbox input image (aspect-preserving, zero-padded) to `[1, 3, 640, 640]` `float32` NCHW, BGR `[0, 255]`, storing `{ scale, padX, padY }`.
    * Decode all **12 raw multi-scale output tensors** across strides `s ∈ {8, 16, 32}` (`cls_{s}`, `obj_{s}`, `bbox_{s}`, `kps_{s}`):
