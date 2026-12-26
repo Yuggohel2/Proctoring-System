@@ -2,7 +2,7 @@
 /**
  * Syncs interconnected milestone Issue labels (`status:done`, `status:blocked`,
  * `status:in-progress`, `status:ready`) and optionally edits a single pinned
- * Discord #status-board embed message.
+ * Discord #status-board message with 3 clean, scannable embeds.
  *
  * Zero external dependencies — uses Node 22 native fetch.
  * Never fails PR checks even if Discord webhook secrets are unset.
@@ -22,11 +22,11 @@ if (!REPO || !TOKEN) {
 const [OWNER, NAME] = REPO.split('/');
 const STATUS_LABELS = ['status:done', 'status:ready', 'status:in-progress', 'status:blocked'];
 const MEMBERS = [
-  { key: 'yug', label: 'Yug (Backend Lead)' },
-  { key: 'nisharg', label: 'Nisharg (ML & DPDP)' },
-  { key: 'mitansh', label: 'Mitansh (Docker & Prof)' },
-  { key: 'samiya', label: 'Samiya (Frontend Edge AI)' },
-  { key: 'karan', label: 'Karan (Frontend UI)' },
+  { key: 'yug', name: 'Yug' },
+  { key: 'nisharg', name: 'Nisharg' },
+  { key: 'mitansh', name: 'Mitansh' },
+  { key: 'samiya', name: 'Samiya' },
+  { key: 'karan', name: 'Karan' },
 ];
 
 async function gh(path, options = {}) {
@@ -56,11 +56,12 @@ function parseBlockedBy(body = '') {
 }
 
 function parseMilestone(issue) {
+  const mTitle = issue.title.match(/\[(M[0-3][a-b]?)\]/i);
+  if (mTitle) return mTitle[1];
   for (const label of issue.labels) {
     if (/^M[0-3]$/.test(label.name)) return label.name;
   }
-  const m = issue.title.match(/\[(M[0-3][a-b]?)\]/i);
-  return m ? m[1].toUpperCase() : 'M?';
+  return 'M?';
 }
 
 function parseOwners(issue) {
@@ -70,20 +71,38 @@ function parseOwners(issue) {
     .map((n) => n.slice('owner:'.length));
 }
 
-function shortTitle(title) {
-  return title
+function shortTitle(title, max = 38) {
+  const cleaned = title
     .replace(/^\[[^\]]+\]\s*[^:]+:\s*/, '')
-    .slice(0, 52)
+    .replace(/^Spike\s+[A-Z]\s*[—-]\s*/i, '')
     .trim();
+  return cleaned.length > max ? `${cleaned.slice(0, max - 1)}…` : cleaned;
 }
 
-function truncateField(text, max = 1020) {
-  if (text.length <= max) return text;
-  return text.slice(0, max - 3) + '...';
+function capitalOwner(key) {
+  return MEMBERS.find((m) => m.key === key)?.name || key;
+}
+
+function progressBar(done, total, width = 10) {
+  if (total <= 0) return '░'.repeat(width);
+  const filled = Math.round((done / total) * width);
+  return '▓'.repeat(filled) + '░'.repeat(Math.max(0, width - filled));
 }
 
 function normalizeWebhookUrl(raw) {
   return raw.replace(/\/github\/?$/i, '').replace(/\/+$/, '');
+}
+
+function truncateDesc(text, max = 4000) {
+  if (text.length <= max) return text;
+  return text.slice(0, max - 3) + '...';
+}
+
+function formatCiShort(ciState) {
+  if (ciState === 'PASS') return 'CI Pass';
+  if (ciState === 'FAIL') return 'CI Fail';
+  if (ciState === 'RUNNING') return 'CI Running';
+  return 'CI Pending';
 }
 
 async function main() {
@@ -194,113 +213,134 @@ async function main() {
     });
   }
 
-  // 4. Build Discord Embed
-  const fields = [];
-  for (const member of MEMBERS) {
-    const mine = enriched.filter((i) => i.owners.includes(member.key));
-    const done = mine.filter((i) => i.computedStatus === 'status:done');
-    const active = mine.filter(
-      (i) => i.computedStatus === 'status:in-progress' || i.computedStatus === 'status:ready',
-    );
-    const blocked = mine.filter((i) => i.computedStatus === 'status:blocked');
-
-    const lines = [];
-    if (done.length) {
-      lines.push(`**[DONE]** ${done.map((i) => `[#${i.number} ${i.milestone}](${i.html_url})`).join(', ')}`);
-    }
-    for (const i of active) {
-      if (i.computedStatus === 'status:in-progress') {
-        const prTag = i.linkedPrs
-          .map((p) => {
-            const alert = p.hasChangesRequested
-              ? ' CHANGES_REQUESTED'
-              : p.ciState === 'FAIL'
-                ? ' CI_FAIL'
-                : p.ciState === 'PASS'
-                  ? ' CI_PASS'
-                  : '';
-            return `PR #${p.number}${alert}`;
-          })
-          .join(', ');
-        lines.push(`**[IN PROGRESS]** [${i.milestone} #${i.number}](${i.html_url}) ${shortTitle(i.title)} (${prTag})`);
-      } else {
-        lines.push(`**[READY]** [${i.milestone} #${i.number}](${i.html_url}) ${shortTitle(i.title)}`);
-      }
-    }
-    for (const i of blocked.slice(0, 2)) {
-      const waitList = i.openBlockers.map((n) => `#${n}`).join(', ');
-      lines.push(`**[BLOCKED]** [${i.milestone} #${i.number}](${i.html_url}) waiting on ${waitList}`);
-    }
-    if (blocked.length > 2) {
-      lines.push(`... +${blocked.length - 2} later blocked task(s)`);
-    }
-    if (!lines.length) {
-      lines.push('No tracked tasks found.');
-    }
-
-    fields.push({
-      name: member.label,
-      value: truncateField(lines.join('\n')),
-      inline: false,
-    });
-  }
-
-  // Open PRs & Alerts
-  const prLines = prStatuses.map((p) => {
-    let badge = '[OPEN]';
-    if (p.hasChangesRequested) badge = '[BUGS / CHANGES REQUESTED]';
-    else if (p.ciState === 'FAIL') badge = '[CI FAIL]';
-    else if (p.isApproved && p.ciState === 'PASS') badge = '[READY TO MERGE]';
-    return `**${badge}** [PR #${p.number}](${p.url}) by \`${p.author}\` — CI: \`${p.ciState}\` — ${p.title.slice(0, 60)}`;
-  });
-  fields.push({
-    name: `Open PRs & Bug / CI Alerts (${prStatuses.length})`,
-    value: truncateField(prLines.length ? prLines.join('\n') : 'No open PRs right now.'),
-    inline: false,
-  });
-
-  // Key interconnected unblock gates
-  const gateIssues = enriched.filter((i) =>
-    /Parity Gate|M1b|Full 18\/18 Security Gate/i.test(i.title),
-  );
-  if (gateIssues.length) {
-    const gateLines = gateIssues.map((g) => {
-      if (g.computedStatus === 'status:done') {
-        return `**[OPEN / DONE]** [#${g.number}](${g.html_url}) ${shortTitle(g.title)}`;
-      }
-      if (g.openBlockers.length === 0) {
-        return `**[UNBLOCKED]** [#${g.number}](${g.html_url}) ${shortTitle(g.title)}`;
-      }
-      return `**[LOCKED]** [#${g.number}](${g.html_url}) ${shortTitle(g.title)} — needs ${g.openBlockers.map((n) => `#${n}`).join(', ')}`;
-    });
-    fields.push({
-      name: 'Interconnected Unblock Gates',
-      value: truncateField(gateLines.join('\n')),
-      inline: false,
-    });
-  }
-
+  const enrichedByNum = new Map(enriched.map((i) => [i.number, i]));
   const doneCount = enriched.filter((i) => i.computedStatus === 'status:done').length;
   const readyCount = enriched.filter((i) => i.computedStatus === 'status:ready').length;
   const inProgCount = enriched.filter((i) => i.computedStatus === 'status:in-progress').length;
   const blockedCount = enriched.filter((i) => i.computedStatus === 'status:blocked').length;
+  const totalCount = enriched.length;
+  const pct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
 
-  const embed = {
-    title: 'Proctoring System — Live Team Status Board',
+  // 4. Build 3 clean, compact Discord embeds inside ONE message
+  // Card 1: Team Live Status (1 line per member — ONLY their current active/next step)
+  const memberLines = MEMBERS.map((member) => {
+    const mine = enriched.filter((i) => i.owners.includes(member.key));
+    const inProg = mine.find((i) => i.computedStatus === 'status:in-progress');
+    if (inProg) {
+      const pr = inProg.linkedPrs[0];
+      const hasIssue = pr && (pr.hasChangesRequested || pr.ciState === 'FAIL');
+      const dot = hasIssue ? '🔴' : '🟡';
+      const stateText = pr?.hasChangesRequested
+        ? 'Changes Requested'
+        : pr?.ciState === 'FAIL'
+          ? 'CI Failed'
+          : 'In Review';
+      const prLink = pr ? `[PR #${pr.number}](${pr.url}) · ${formatCiShort(pr.ciState)}` : `[#${inProg.number}](${inProg.html_url})`;
+      return `${dot} **${member.name}** · \`${inProg.milestone}\` ${stateText} — ${prLink}`;
+    }
+
+    const ready = mine.find((i) => i.computedStatus === 'status:ready');
+    if (ready) {
+      return `🔵 **${member.name}** · \`${ready.milestone}\` Ready — [#${ready.number} ${shortTitle(ready.title)}](${ready.html_url})`;
+    }
+
+    const blocked = mine.find((i) => i.computedStatus === 'status:blocked');
+    if (blocked) {
+      const waitingLabels = blocked.openBlockers.slice(0, 2).map((num) => {
+        const bi = enrichedByNum.get(num);
+        const ownerName = bi && bi.owners.length ? capitalOwner(bi.owners[0]) : 'Task';
+        return `${ownerName} (#${num})`;
+      });
+      const more = blocked.openBlockers.length > 2 ? ` +${blocked.openBlockers.length - 2}` : '';
+      return `🔒 **${member.name}** · \`${blocked.milestone}\` Blocked — [#${blocked.number}](${blocked.html_url}) waiting on ${waitingLabels.join(', ')}${more}`;
+    }
+
+    return `🟢 **${member.name}** · All milestones done`;
+  });
+
+  const teamEmbed = {
+    title: 'Proctoring System · Live Team Status',
     url: `https://github.com/${REPO}/issues?q=label%3Amilestone-tracker`,
-    color: prStatuses.some((p) => p.hasChangesRequested || p.ciState === 'FAIL')
-      ? 0xd93f0b
-      : 0x0052cc,
-    description:
-      `Progress: **${doneCount}/${enriched.length} Done** | **${inProgCount} In Progress** | **${readyCount} Ready** | **${blockedCount} Blocked**\n` +
-      `All teammates: put \`Closes #<issue>\` in your PR description so downstream gates unlock automatically on merge.`,
-    fields,
-    footer: { text: `${REPO} • Auto-updated by GitHub Actions` },
+    color: doneCount === totalCount && totalCount > 0 ? 0x16a34a : 0x2563eb,
+    description: truncateDesc(
+      `\`${progressBar(doneCount, totalCount)}\` **${doneCount}/${totalCount} Done (${pct}%)** · [All Issues](https://github.com/${REPO}/issues?q=label%3Amilestone-tracker)\n\n` +
+        memberLines.join('\n'),
+    ),
+  };
+
+  // Card 2: Open PRs & Bug Alerts
+  const anyPrAlert = prStatuses.some((p) => p.hasChangesRequested || p.ciState === 'FAIL');
+  const prColor = anyPrAlert ? 0xdc2626 : prStatuses.length > 0 ? 0xd97706 : 0x16a34a;
+  const prLines = prStatuses.map((p) => {
+    let icon = '🟡';
+    let label = 'Needs Review';
+    if (p.hasChangesRequested) {
+      icon = '🔴';
+      label = 'Changes Requested';
+    } else if (p.ciState === 'FAIL') {
+      icon = '🔴';
+      label = 'CI Failed';
+    } else if (p.isApproved && p.ciState === 'PASS') {
+      icon = '🟢';
+      label = 'Ready to Merge';
+    }
+    return `${icon} [PR #${p.number}](${p.url}) · \`${p.author}\` · ${formatCiShort(p.ciState)} · ${label}`;
+  });
+
+  const prEmbed = {
+    title: `Open PRs & Bug Alerts (${prStatuses.length})`,
+    color: prColor,
+    description: truncateDesc(
+      prLines.length ? prLines.join('\n') : '✅ No open PRs right now — all clear.',
+    ),
+  };
+
+  // Card 3: Interconnected Unblock Gates
+  const gateDefs = [
+    { match: /Parity Gate/i, label: 'Live SFace Parity' },
+    { match: /M1b/i, label: 'M1b Integration' },
+    { match: /Full 18\/18 Security Gate/i, label: 'Final M3 Pitch Gate' },
+  ];
+
+  const gateLines = [];
+  let allGatesUnlocked = true;
+  for (const def of gateDefs) {
+    const g = enriched.find((i) => def.match.test(i.title));
+    if (!g) continue;
+    const mergedCount = g.blockers.length - g.openBlockers.length;
+    const ratio = g.blockers.length > 0 ? `\`${mergedCount}/${g.blockers.length}\` merged` : 'no blockers';
+    if (g.computedStatus === 'status:done') {
+      gateLines.push(`🟢 **${def.label}** ([#${g.number}](${g.html_url})) · Done`);
+    } else if (g.openBlockers.length === 0) {
+      gateLines.push(`🔵 **${def.label}** ([#${g.number}](${g.html_url})) · Unlocked & Ready!`);
+    } else {
+      allGatesUnlocked = false;
+      const waitNames = [
+        ...new Set(
+          g.openBlockers.map((num) => {
+            const bi = enrichedByNum.get(num);
+            return bi && bi.owners.length ? capitalOwner(bi.owners[0]) : `#${num}`;
+          }),
+        ),
+      ];
+      gateLines.push(
+        `🔒 **${def.label}** ([#${g.number}](${g.html_url})) · ${ratio} · waiting on ${waitNames.join(', ')}`,
+      );
+    }
+  }
+
+  const gatesEmbed = {
+    title: 'Interconnected Unblock Gates',
+    color: allGatesUnlocked ? 0x16a34a : 0x7c3aed,
+    description: truncateDesc(gateLines.length ? gateLines.join('\n') : 'No gates configured.'),
+    footer: {
+      text: `${REPO} • Auto-updated by GitHub Actions • Put "Closes #<issue>" in PR descriptions`,
+    },
     timestamp: new Date().toISOString(),
   };
 
   console.log(
-    `Board computed: ${doneCount}/${enriched.length} done, ${inProgCount} in-progress, ${readyCount} ready, ${blockedCount} blocked, ${prStatuses.length} open PR(s).`,
+    `Board computed: ${doneCount}/${totalCount} done, ${inProgCount} in-progress, ${readyCount} ready, ${blockedCount} blocked, ${prStatuses.length} open PR(s).`,
   );
 
   // 5. Post or edit Discord webhook message (skip cleanly if secret not configured)
@@ -314,7 +354,7 @@ async function main() {
   const webhookBase = normalizeWebhookUrl(RAW_WEBHOOK_URL);
   const body = JSON.stringify({
     username: 'Proctor Status Board',
-    embeds: [embed],
+    embeds: [teamEmbed, prEmbed, gatesEmbed],
     allowed_mentions: { parse: [] },
   });
 
@@ -345,7 +385,7 @@ async function main() {
     throw new Error(`Discord POST ${postRes.status}: ${text.slice(0, 300)}`);
   }
   const posted = await postRes.json();
-  console.log(`Posted Discord status board message!`);
+  console.log('Posted Discord status board message!');
   console.log(`NEW DISCORD_STATUS_MESSAGE_ID=${posted.id}`);
   console.log(
     'Save this value as repository secret DISCORD_STATUS_MESSAGE_ID so future updates edit this same pinned message.',
