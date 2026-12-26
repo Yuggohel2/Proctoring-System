@@ -1,0 +1,44 @@
+name: Status Board
+
+on:
+  issues:
+    types: [opened, edited, closed, reopened, labeled, unlabeled]
+  pull_request:
+    types: [opened, reopened, edited, closed, synchronize, ready_for_review, converted_to_draft]
+  pull_request_review:
+    types: [submitted, dismissed]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+
+concurrency:
+  group: status-board
+  cancel-in-progress: false
+
+permissions:
+  issues: write
+  pull-requests: read
+  checks: read
+  contents: read
+
+jobs:
+  update-status-board:
+    name: update-status-board
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sync labels and update Discord status board
+        run: node .github/scripts/update-status-board.mjs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISCORD_STATUS_WEBHOOK_URL: ${{ secrets.DISCORD_STATUS_WEBHOOK_URL }}
+          DISCORD_STATUS_MESSAGE_ID: ${{ secrets.DISCORD_STATUS_MESSAGE_ID }}
