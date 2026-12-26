@@ -159,6 +159,7 @@ async function createRealTestStack(options?: {
     sqlite,
     evidenceDir: tmpDir,
     encKeyV1Hex: env.EVIDENCE_ENC_KEY_V1,
+    nowFn: () => fakeNow,
   });
   const nonceStore = createHeartbeatNonceStore();
   const spotCheckScheduler = new SpotCheckScheduler({ db, randomFn: () => 0.1 });
@@ -166,6 +167,7 @@ async function createRealTestStack(options?: {
   const evaluateAttempt = createTriageEvaluator({ db });
 
   const app = Fastify({ logger: false, bodyLimit: 256 * 1024 });
+  const testOwnershipGuard = async () => {};
   await app.register(proctoringRoutes, {
     db,
     sqlite,
@@ -175,6 +177,8 @@ async function createRealTestStack(options?: {
     nonceStore,
     spotCheckScheduler,
     cohortRing,
+    studentAttemptPreHandlers: [testOwnershipGuard],
+    enrollPreHandlers: [testOwnershipGuard],
     nowFn: () => fakeNow,
   });
 
@@ -197,20 +201,27 @@ async function createRealTestStack(options?: {
 }
 
 describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, #12, #18)', () => {
-  it('#6 ERP proxy bypass triggers erp_enrollment_mismatch (RED) & zero permanent biometrics in users table', async () => {
-    const stack = await createRealTestStack({
-      attemptStatus: 'CONSENTED',
-      erpPhotoPath: path.join(FIXTURES_DIR, 'personA_2.webp'),
-    });
-
+  it('#6a Zero permanent biometric embedding columns exist in real SQLite users table', async () => {
+    const stack = await createRealTestStack({ attemptStatus: 'CONSENTED' });
     try {
-      // Part A (always runs in CI & local): real SQLite schema has ZERO permanent biometric columns on users
       const cols = stack.sqlite.prepare(`PRAGMA table_info(users)`).all() as Array<{ name: string }>;
       const colNames = cols.map((c) => c.name.toLowerCase());
       expect(colNames.some((n) => n.includes('embedding') || n.includes('biometric'))).toBe(false);
+    } finally {
+      await stack.app.close();
+      stack.sqlite.close();
+    }
+  });
 
-      // Part B (real YuNet + SFace ONNX inference when models & portrait fixtures are provisioned)
-      if (hasRealMlModelsAndPortraits) {
+  it.skipIf(!hasRealMlModelsAndPortraits)(
+    '#6b ERP proxy bypass via real YuNet+SFace triggers erp_enrollment_mismatch (RED)',
+    async () => {
+      const stack = await createRealTestStack({
+        attemptStatus: 'CONSENTED',
+        erpPhotoPath: path.join(FIXTURES_DIR, 'personA_2.webp'),
+      });
+
+      try {
         const proxyWebp = await fsPromises.readFile(path.join(FIXTURES_DIR, 'personB_1.webp'));
         const payload = {
           frameWebpBase64: proxyWebp.toString('base64'),
@@ -251,32 +262,34 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
         const triage = stack.evaluateAttempt('att-sec');
         expect(triage.triageBucket).toBe('RED');
         expect(triage.riskSummary.redReasons).toContain('hard:erp_enrollment_mismatch');
+      } finally {
+        await stack.app.close();
+        stack.sqlite.close();
       }
-    } finally {
-      await stack.app.close();
-      stack.sqlite.close();
-    }
+    },
+  );
+
+  it('#7a EnrollRequestSchema strictly strips spoofed client meanLuma and faceCount', () => {
+    const stripped = EnrollRequestSchema.parse({
+      frameWebpBase64: MINIMAL_VALID_WEBP.toString('base64'),
+      baselineMetrics: { baseYaw: 0, basePitch: 0, noiseFloorDb: -50 },
+      enrolledDeviceId: 'cam-1',
+      meanLuma: 200,
+      faceCount: 1,
+    });
+    expect('meanLuma' in stripped).toBe(false);
+    expect('faceCount' in stripped).toBe(false);
   });
 
-  it('#7 Server YuNet+SFace spot-check & serverMeanLuma defense against client meanLuma/faceCount spoofing', async () => {
-    const stack = await createRealTestStack({
-      attemptStatus: 'CONSENTED',
-      erpPhotoPath: path.join(FIXTURES_DIR, 'personA_2.webp'),
-    });
-
-    try {
-      // Verify schema strictly strips spoofed client meanLuma/faceCount
-      const stripped = EnrollRequestSchema.parse({
-        frameWebpBase64: MINIMAL_VALID_WEBP.toString('base64'),
-        baselineMetrics: { baseYaw: 0, basePitch: 0, noiseFloorDb: -50 },
-        enrolledDeviceId: 'cam-1',
-        meanLuma: 200,
-        faceCount: 1,
+  it.skipIf(!hasRealMlModelsAndPortraits)(
+    '#7b Server YuNet+SFace spot-check & serverMeanLuma defense against client meanLuma/faceCount spoofing',
+    async () => {
+      const stack = await createRealTestStack({
+        attemptStatus: 'CONSENTED',
+        erpPhotoPath: path.join(FIXTURES_DIR, 'personA_2.webp'),
       });
-      expect('meanLuma' in stripped).toBe(false);
-      expect('faceCount' in stripped).toBe(false);
 
-      if (hasRealMlModelsAndPortraits) {
+      try {
         // personA_1.webp has real serverMeanLuma ~77 (< 140) even if attacker sends meanLuma: 200
         const a1Webp = await fsPromises.readFile(path.join(FIXTURES_DIR, 'personA_1.webp'));
         const enrollRes = await stack.app.inject({
@@ -346,12 +359,12 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
         expect(scRes.json().reasons).toContain('invalid_face_count:2');
 
         expect(stack.evaluateAttempt('att-sec').triageBucket).toBe('RED');
+      } finally {
+        await stack.app.close();
+        stack.sqlite.close();
       }
-    } finally {
-      await stack.app.close();
-      stack.sqlite.close();
-    }
-  });
+    },
+  );
 
   it('#8 Heartbeat replay & 2-nonce tamper rejected and flagged as HARD tamper', async () => {
     const stack = await createRealTestStack({ attemptStatus: 'IN_PROGRESS' });
@@ -637,6 +650,8 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
         })
         .run();
 
+      // Save evidence while server clock is oldCapture so expiresAt = oldCapture + 30d (< now)
+      stack.setNow(oldCapture);
       const normalAsset = await stack.evidenceStorage.saveEncryptedEvidence({
         attemptId: 'att-sec',
         kind: 'EVENT',
@@ -653,6 +668,7 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
         webpBuffer: MINIMAL_VALID_WEBP,
         capturedAt: oldCapture,
       });
+      stack.setNow(now);
 
       const cron = createDpdpPurgeCron({ evidenceStorage: stack.evidenceStorage });
       const summary = await cron.runOnce(now);
@@ -755,6 +771,104 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
       expect(stored[0]!.severity).toBe('HARD');
       expect(stored[0]!.isCorrelated).toBe(0);
       expect(stack.evaluateAttempt('att-sec').triageBucket).toBe('RED');
+
+      // Also test: 20s face_missing sent as SOFT inside a 10-student cohort MUST be promoted to HARD and NEVER dampened,
+      // AND 2 external_code_paste events sent as INFO MUST NOT bypass RED triage!
+      const stack2 = await createRealTestStack({ attemptStatus: 'IN_PROGRESS' });
+      try {
+        const tStart = stack2.getNow();
+        // Move clock forward 25s so 20s face_missing fits cleanly inside [startedAt, now]
+        stack2.setNow(tStart + 25_000);
+        const tNow = stack2.getNow();
+        const nonce2 = stack2.nonceStore.issueNonce('att-sec');
+
+        // Seed 9 other active students + 3 face_missing events in cohortRing
+        // (would trigger correlation dampening if severity were left as SOFT)
+        const cohort = new CohortCorrelationRing();
+        for (let i = 0; i < 9; i++) {
+          cohort.recordHeartbeat('exam-sec', `peer-${i}`, tNow);
+        }
+        cohort.recordEvent('exam-sec', 'peer-0', 'face_missing', tNow);
+        cohort.recordEvent('exam-sec', 'peer-1', 'face_missing', tNow);
+
+        const app2 = Fastify({ logger: false, bodyLimit: 256 * 1024 });
+        const guard2 = async () => {};
+        await app2.register(proctoringRoutes, {
+          db: stack2.db,
+          sqlite: stack2.sqlite,
+          env: stack2.env,
+          faceVerifier: stack2.faceVerifier,
+          evidenceStorage: stack2.evidenceStorage,
+          nonceStore: stack2.nonceStore,
+          spotCheckScheduler: stack2.spotCheckScheduler,
+          cohortRing: cohort,
+          studentAttemptPreHandlers: [guard2],
+          enrollPreHandlers: [guard2],
+          nowFn: () => stack2.getNow(),
+        });
+
+        try {
+          const res2 = await app2.inject({
+            method: 'POST',
+            url: '/api/attempts/att-sec/heartbeat',
+            payload: {
+              seq: 1,
+              challengeNonce: nonce2,
+              events: [
+                {
+                  seq: 1,
+                  eventType: 'face_missing',
+                  severity: 'SOFT', // Attempted SOFT downgrade on 20s HARD-eligible face_missing
+                  clientStartTs: tStart,
+                  clientEndTs: tStart + 21_000,
+                  durationMs: 21_000,
+                  peakConfidence: 0.95,
+                  rawMetrics: {},
+                },
+                {
+                  seq: 2,
+                  eventType: 'external_code_paste',
+                  severity: 'INFO', // Attempted INFO bypass
+                  clientStartTs: tStart + 1_000,
+                  clientEndTs: tStart + 1_000,
+                  durationMs: 0,
+                  peakConfidence: 1,
+                  rawMetrics: {},
+                },
+                {
+                  seq: 3,
+                  eventType: 'external_code_paste',
+                  severity: 'INFO',
+                  clientStartTs: tStart + 2_000,
+                  clientEndTs: tStart + 2_000,
+                  durationMs: 0,
+                  peakConfidence: 1,
+                  rawMetrics: {},
+                },
+              ],
+            },
+          });
+          expect(res2.statusCode).toBe(200);
+
+          const fmRow = stack2.sqlite
+            .prepare(
+              `SELECT severity, is_correlated_artifact AS isCorrelated
+               FROM violation_events WHERE attempt_id = 'att-sec' AND event_type = 'face_missing'`,
+            )
+            .get() as { severity: string; isCorrelated: number };
+          expect(fmRow.severity).toBe('HARD');
+          expect(fmRow.isCorrelated).toBe(0);
+
+          const triage2 = stack2.evaluateAttempt('att-sec');
+          expect(triage2.triageBucket).toBe('RED');
+          expect(triage2.riskSummary.externalPasteCount).toBe(2);
+        } finally {
+          await app2.close();
+        }
+      } finally {
+        await stack2.app.close();
+        stack2.sqlite.close();
+      }
     } finally {
       await stack.app.close();
       stack.sqlite.close();

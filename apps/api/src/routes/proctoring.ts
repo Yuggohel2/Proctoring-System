@@ -72,6 +72,18 @@ const MANDATORY_HARD_CLIENT_EVENTS = new Set([
   'blur_then_external_paste',
 ]);
 
+/** Scored non-HARD client events that must never be downgraded to INFO by a tampered browser. */
+const NON_INFO_CLIENT_EVENTS = new Set([
+  'external_code_paste',
+  'tab_blur',
+  'face_missing',
+  'head_away',
+  'audio_visual_speech',
+  'network_drop',
+  'multi_monitor_detected',
+  'virtual_camera_suspected',
+]);
+
 function hasPathTraversal(value: string): boolean {
   return PATH_TRAVERSAL_PATTERN.test(value) || value.includes('\0');
 }
@@ -219,6 +231,19 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
     return;
   }
 
+  // Fail-closed authorization gate (CWE-862): when real service dependencies are supplied,
+  // registration MUST provide non-empty auth + ownership preHandler hooks.
+  if (
+    !opts.studentAttemptPreHandlers ||
+    opts.studentAttemptPreHandlers.length === 0 ||
+    !opts.enrollPreHandlers ||
+    opts.enrollPreHandlers.length === 0
+  ) {
+    throw new Error(
+      'proctoringRoutes requires non-empty studentAttemptPreHandlers and enrollPreHandlers when real dependencies are supplied',
+    );
+  }
+
   const db = opts.db;
   const sqlite = opts.sqlite;
   const env = opts.env;
@@ -228,8 +253,8 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
   const spotCheckScheduler = opts.spotCheckScheduler ?? new SpotCheckScheduler({ db });
   const cohortRing = opts.cohortRing ?? new CohortCorrelationRing();
   const nowFn = opts.nowFn ?? (() => Date.now());
-  const basePreHandlers = opts.studentAttemptPreHandlers ?? [];
-  const enrollPreHandlers = opts.enrollPreHandlers ?? basePreHandlers;
+  const basePreHandlers = opts.studentAttemptPreHandlers;
+  const enrollPreHandlers = opts.enrollPreHandlers;
 
   const enrollRetries = new Map<string, number>();
   // Tracks strictly monotonic heartbeat sequence numbers (separate from per-event seqs)
@@ -498,13 +523,8 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
         });
       }
 
-      // 3) Update in-memory 10s cohort correlation ring (only dampenable environmental/network events)
+      // 3) Record heartbeat liveness in 10s cohort correlation ring
       cohortRing.recordHeartbeat(attempt.examId, attemptId, now);
-      for (const ev of events) {
-        if (CORRELATION_DAMPENABLE_EVENTS.has(ev.eventType)) {
-          cohortRing.recordEvent(attempt.examId, attemptId, ev.eventType, now);
-        }
-      }
 
       const minTs = attempt.startedAt ?? attempt.consentAcceptedAt;
       const maxTs = now + 5_000;
@@ -512,11 +532,16 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
       // 4) Single synchronous SQLite WAL transaction (zero 60s RAM write-behind buffer)
       let issuedSpotCheck: ReturnType<SpotCheckScheduler['maybeIssueSpotCheck']>;
       const commitHeartbeat = sqlite.transaction(() => {
-        const existingCount = db
-          .select({ id: violationEvents.id })
+        const existingRows = db
+          .select({ id: violationEvents.id, eventType: violationEvents.eventType })
           .from(violationEvents)
           .where(eq(violationEvents.attemptId, attemptId))
-          .all().length;
+          .all();
+
+        const existingCount = existingRows.length;
+        let cumulativeFaceMissingCount = existingRows.filter(
+          (r) => r.eventType === 'face_missing',
+        ).length;
 
         const remainingQuota = Math.max(0, SCORING_CONFIG_V1.maxEventsPerAttempt - existingCount);
         const acceptedEvents = events
@@ -528,15 +553,44 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
           const clampedEnd = Math.max(clampedStart, Math.min(maxTs, ev.clientEndTs));
           // Strict duration clamp: cannot exceed clamped [start, end] span (prevents duration spoofing)
           const clampedDuration = Math.max(0, Math.min(ev.durationMs, clampedEnd - clampedStart));
-          // Prevent tampered clients from downgrading mandatory HARD events to SOFT/INFO
-          const authoritativeSeverity = MANDATORY_HARD_CLIENT_EVENTS.has(ev.eventType)
-            ? 'HARD'
-            : ev.severity;
-          // Never allow colluding students to dampen HARD cheating events via cohort ring
-          const isCorrelated =
+
+          // Determine authoritative severity BEFORE correlation check (prevents client SOFT/INFO
+          // downgrade from dampening HARD-eligible face_missing or bypassing external_code_paste)
+          let authoritativeSeverity: 'HARD' | 'SOFT' | 'INFO' = ev.severity;
+          if (MANDATORY_HARD_CLIENT_EVENTS.has(ev.eventType)) {
+            authoritativeSeverity = 'HARD';
+          } else if (ev.eventType === 'face_missing') {
+            cumulativeFaceMissingCount++;
+            if (
+              clampedDuration >= SCORING_CONFIG_V1.faceMissingHardMs ||
+              cumulativeFaceMissingCount >= SCORING_CONFIG_V1.faceMissingHardCount
+            ) {
+              authoritativeSeverity = 'HARD';
+            } else {
+              authoritativeSeverity = 'SOFT';
+            }
+          } else if (ev.eventType === 'fullscreen_exit') {
+            if (
+              ev.severity === 'INFO' &&
+              clampedDuration < SCORING_CONFIG_V1.accidentalEscReenterMs
+            ) {
+              authoritativeSeverity = 'INFO';
+            } else {
+              authoritativeSeverity = ev.severity === 'HARD' ? 'HARD' : 'SOFT';
+            }
+          } else if (NON_INFO_CLIENT_EVENTS.has(ev.eventType) && ev.severity === 'INFO') {
+            authoritativeSeverity = 'SOFT';
+          }
+
+          // Only non-HARD dampenable environmental/network events enter or match the cohort ring
+          let isCorrelated = false;
+          if (
             authoritativeSeverity !== 'HARD' &&
-            CORRELATION_DAMPENABLE_EVENTS.has(ev.eventType) &&
-            cohortRing.isCorrelatedArtifact(attempt.examId, ev.eventType, now);
+            CORRELATION_DAMPENABLE_EVENTS.has(ev.eventType)
+          ) {
+            cohortRing.recordEvent(attempt.examId, attemptId, ev.eventType, now);
+            isCorrelated = cohortRing.isCorrelatedArtifact(attempt.examId, ev.eventType, now);
+          }
 
           db.insert(violationEvents)
             .values({
@@ -654,35 +708,6 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
       }
 
       const now = nowFn();
-      if (now > pendingCheck.deadlineAt) {
-        sqlite
-          .transaction(() => {
-            const cas = sqlite
-              .prepare(
-                `UPDATE spot_checks SET status = 'MISSED', responded_at = ? WHERE id = ? AND status = 'PENDING'`,
-              )
-              .run(now, pendingCheck.id);
-            if (cas.changes === 1) {
-              insertServerViolationInsideTx(db, {
-                attemptId,
-                eventType: 'server_spot_check_fail',
-                severity: 'HARD',
-                nowMs: now,
-                rawMetrics: {
-                  reason: 'spot_check_deadline_exceeded',
-                  spotCheckId: pendingCheck.id,
-                },
-              });
-            }
-          })
-          .immediate();
-
-        return reply.code(409).send({
-          error: ERROR_CODES.CONFLICT,
-          message: 'Spot-check deadline exceeded',
-        });
-      }
-
       const student = db.select().from(users).where(eq(users.id, attempt.studentId)).get();
       if (!student?.erpPhotoPath || !attempt.enrollmentEmbeddingJson) {
         return reply.code(409).send({
@@ -691,23 +716,89 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
         });
       }
 
-      const enrollmentEmbedding = JSON.parse(attempt.enrollmentEmbeddingJson) as number[];
-      const verifyRes = await faceVerifier.verifySpotCheck({
-        primaryWebp: primaryDecoded.buffer,
-        tintWebp: tintBuffer,
-        enrollmentEmbedding,
-        erpPhotoPath: student.erpPhotoPath,
-        livenessType: pendingCheck.livenessType,
-      });
+      // Atomically claim the on-time PENDING spot-check BEFORE awaiting async ONNX verification
+      // so a concurrent heartbeat cannot mark an on-time submission as MISSED mid-inference.
+      const claimSpotCheckTx = sqlite.transaction((): 'CLAIMED' | 'EXPIRED' | 'CONFLICT' => {
+        if (now > pendingCheck.deadlineAt) {
+          const missCas = sqlite
+            .prepare(
+              `UPDATE spot_checks
+               SET status = 'MISSED', responded_at = ?
+               WHERE id = ? AND status = 'PENDING' AND responded_at IS NULL`,
+            )
+            .run(now, pendingCheck.id);
+          if (missCas.changes === 1) {
+            insertServerViolationInsideTx(db, {
+              attemptId,
+              eventType: 'server_spot_check_fail',
+              severity: 'HARD',
+              nowMs: now,
+              rawMetrics: {
+                reason: 'spot_check_deadline_exceeded',
+                spotCheckId: pendingCheck.id,
+              },
+            });
+          }
+          return 'EXPIRED';
+        }
 
-      const savedAsset = await evidenceStorage.saveEncryptedEvidence({
-        attemptId,
-        kind: 'SPOT_CHECK',
-        priorityRank: 1,
-        reason: `spot_check_${pendingCheck.livenessType.toLowerCase()}`,
-        webpBuffer: primaryDecoded.buffer,
-        capturedAt: now,
+        const claimCas = sqlite
+          .prepare(
+            `UPDATE spot_checks
+             SET responded_at = ?
+             WHERE id = ? AND status = 'PENDING' AND responded_at IS NULL AND deadline_at >= ?`,
+          )
+          .run(now, pendingCheck.id, now);
+        return claimCas.changes === 1 ? 'CLAIMED' : 'CONFLICT';
       });
+      const claimOutcome = claimSpotCheckTx.immediate();
+
+      if (claimOutcome === 'EXPIRED') {
+        return reply.code(409).send({
+          error: ERROR_CODES.CONFLICT,
+          message: 'Spot-check deadline exceeded',
+        });
+      }
+      if (claimOutcome !== 'CLAIMED') {
+        return reply.code(409).send({
+          error: ERROR_CODES.CONFLICT,
+          message: 'Spot-check is already being processed or settled',
+        });
+      }
+
+      const enrollmentEmbedding = JSON.parse(attempt.enrollmentEmbeddingJson) as number[];
+      let verifyRes: Awaited<ReturnType<ServerFaceVerifier['verifySpotCheck']>>;
+      let savedAsset: Awaited<ReturnType<EvidenceStorageService['saveEncryptedEvidence']>>;
+      try {
+        verifyRes = await faceVerifier.verifySpotCheck({
+          primaryWebp: primaryDecoded.buffer,
+          tintWebp: tintBuffer,
+          enrollmentEmbedding,
+          erpPhotoPath: student.erpPhotoPath,
+          livenessType: pendingCheck.livenessType,
+        });
+
+        savedAsset = await evidenceStorage.saveEncryptedEvidence({
+          attemptId,
+          kind: 'SPOT_CHECK',
+          priorityRank: 1,
+          reason: `spot_check_${pendingCheck.livenessType.toLowerCase()}`,
+          webpBuffer: primaryDecoded.buffer,
+          capturedAt: now,
+        });
+      } catch (err) {
+        // Release claim on unexpected verification/storage failure so the row never stays stuck
+        sqlite
+          .transaction(() => {
+            sqlite
+              .prepare(
+                `UPDATE spot_checks SET responded_at = NULL WHERE id = ? AND status = 'PENDING' AND responded_at = ?`,
+              )
+              .run(pendingCheck.id, now);
+          })
+          .immediate();
+        throw err;
+      }
 
       let updated = false;
       sqlite
@@ -715,18 +806,16 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
           const cas = sqlite
             .prepare(
               `UPDATE spot_checks
-               SET responded_at = ?,
-                   server_face_count = ?,
+               SET server_face_count = ?,
                    server_cosine_enroll = ?,
                    server_cosine_erp = ?,
                    liveness_delta_face = ?,
                    liveness_delta_bg = ?,
                    status = ?,
                    asset_id = ?
-               WHERE id = ? AND status = 'PENDING'`,
+               WHERE id = ? AND status = 'PENDING' AND responded_at = ?`,
             )
             .run(
-              now,
               verifyRes.serverFaceCount,
               verifyRes.serverCosineEnroll,
               verifyRes.serverCosineErp,
@@ -735,6 +824,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
               verifyRes.status,
               savedAsset.assetId,
               pendingCheck.id,
+              now,
             );
 
           if (cas.changes !== 1) {
@@ -871,7 +961,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
         return reply.code(200).send(saved);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to store evidence';
-        if (msg.includes('EVENT_SNAPSHOT_CAP_REACHED')) {
+        if (msg.includes('EVENT_SNAPSHOT_CAP_REACHED') || msg.includes('LEGAL_HOLD_ACTIVE')) {
           return reply.code(409).send({ error: ERROR_CODES.CONFLICT, message: msg });
         }
         return reply.code(400).send({ error: ERROR_CODES.INVALID_IMAGE, message: msg });

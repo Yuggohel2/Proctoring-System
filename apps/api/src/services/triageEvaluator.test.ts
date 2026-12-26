@@ -331,4 +331,35 @@ describe('triageEvaluator (ruleVersion v1.0 — 16 edge cases)', () => {
       sqlite.close();
     }
   });
+
+  it('17. prevents client-supplied INFO severity from bypassing external_code_paste count triage', () => {
+    const { sqlite, addEvent, evaluate } = createDbWithAttempt();
+    try {
+      addEvent({ eventType: 'external_code_paste', severity: 'INFO' });
+      expect(evaluate('att-1').triageBucket).toBe('AMBER');
+
+      addEvent({ eventType: 'external_code_paste', severity: 'INFO' });
+      expect(evaluate('att-1').triageBucket).toBe('RED');
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('18. handles prototype-named event types (constructor, __proto__) safely as numeric counts', () => {
+    const { sqlite, addEvent, evaluate } = createDbWithAttempt();
+    try {
+      addEvent({ eventType: 'constructor', severity: 'INFO' });
+      addEvent({ eventType: '__proto__', severity: 'INFO' });
+      const res = evaluate('att-1');
+      const counts = res.riskSummary.eventTypeCounts as Record<string, number>;
+      expect(counts['constructor']).toBe(1);
+      expect(counts['__proto__']).toBe(1);
+      const serialized = JSON.parse(JSON.stringify(res.riskSummary)) as {
+        eventTypeCounts: Record<string, number>;
+      };
+      expect(serialized.eventTypeCounts['constructor']).toBe(1);
+    } finally {
+      sqlite.close();
+    }
+  });
 });

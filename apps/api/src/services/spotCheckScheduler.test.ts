@@ -172,7 +172,20 @@ describe('SpotCheckScheduler (serverMeanLuma < 140 luminance gating & overdue ex
       expect(sc1!.deadlineMs).toBe(4_000);
       expect(sc1!.tintRgb).toHaveLength(3);
 
-      // Expire overdue spot check after 5s
+      // Recovering on next heartbeat 1.5s later re-delivers SAME nonce with remaining deadline (2.5s, never extended)
+      const sc1Recovered = scheduler.maybeIssueSpotCheck({
+        attemptId: 'att-1',
+        startedAt: now,
+        endsAt: now + 3600_000,
+        serverMeanLuma: 85,
+        nowMs: times[0]! + 1_500,
+      });
+      expect(sc1Recovered).toBeDefined();
+      expect(sc1Recovered!.nonce).toBe(sc1!.nonce);
+      expect(sc1Recovered!.deadlineMs).toBe(2_500);
+      expect(sc1Recovered!.tintRgb).toEqual(sc1!.tintRgb);
+
+      // Expire overdue unclaimed spot check after 5s
       const missed = scheduler.expireOverdueSpotChecks('att-1', times[0]! + 5_000);
       expect(missed).toHaveLength(1);
 
@@ -188,6 +201,12 @@ describe('SpotCheckScheduler (serverMeanLuma < 140 luminance gating & overdue ex
       expect(sc2!.livenessType).toBe('SILENT_KEYFRAME');
       expect(sc2!.deadlineMs).toBe(10_000);
       expect(sc2!.tintRgb).toBeUndefined();
+
+      // Claiming sc2 (setting responded_at) must protect it from deadline expiry during ONNX inference
+      sqlite
+        .prepare(`UPDATE spot_checks SET responded_at = ? WHERE nonce = ?`)
+        .run(times[1]! + 9_000, sc2!.nonce);
+      expect(scheduler.expireOverdueSpotChecks('att-1', times[1]! + 15_000)).toEqual([]);
     } finally {
       sqlite.close();
     }

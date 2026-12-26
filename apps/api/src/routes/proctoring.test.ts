@@ -137,6 +137,7 @@ describe.skipIf(!hasRealMlFixtures)(
       const evaluateAttempt = createTriageEvaluator({ db });
 
       const app = Fastify({ logger: false, bodyLimit: 256 * 1024 });
+      const testAuthPreHandler = async () => {};
       await app.register(proctoringRoutes, {
         db,
         sqlite,
@@ -146,6 +147,8 @@ describe.skipIf(!hasRealMlFixtures)(
         nonceStore,
         spotCheckScheduler,
         cohortRing,
+        studentAttemptPreHandlers: [testAuthPreHandler],
+        enrollPreHandlers: [testAuthPreHandler],
         nowFn: () => fakeNow,
       });
 
@@ -265,6 +268,34 @@ describe.skipIf(!hasRealMlFixtures)(
         });
         expect(replayRes.statusCode).toBe(409);
         expect(evaluateAttempt('att-1').triageBucket).toBe('RED');
+      } finally {
+        await app.close();
+        sqlite.close();
+      }
+    });
+
+    it('fails closed at registration if real dependencies are passed without auth/ownership preHandlers', async () => {
+      const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'proctor-failclosed-'));
+      tempDirs.push(tmpDir);
+      const env = loadEnv({ NODE_ENV: 'test', SQLITE_DB_PATH: ':memory:', EVIDENCE_DIR: tmpDir });
+      const { db, sqlite } = openDatabase(':memory:');
+      const app = Fastify({ logger: false });
+      try {
+        await expect(
+          app.register(proctoringRoutes, {
+            db,
+            sqlite,
+            env,
+            faceVerifier: new OnnxServerFaceVerifier(),
+            evidenceStorage: createEvidenceStorageService({
+              db,
+              sqlite,
+              evidenceDir: tmpDir,
+              encKeyV1Hex: env.EVIDENCE_ENC_KEY_V1,
+            }),
+            nonceStore: createHeartbeatNonceStore(),
+          }),
+        ).rejects.toThrow(/requires non-empty studentAttemptPreHandlers and enrollPreHandlers/);
       } finally {
         await app.close();
         sqlite.close();

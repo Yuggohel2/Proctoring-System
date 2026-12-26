@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, eq, lt } from 'drizzle-orm';
+import { and, eq, isNull, lt } from 'drizzle-orm';
 import {
   SCORING_CONFIG_V1,
   type LivenessType,
@@ -204,6 +204,10 @@ export class SpotCheckScheduler {
     return [...times];
   }
 
+  /**
+   * Marks overdue UNCLAIMED PENDING spot-checks (respondedAt IS NULL) as MISSED.
+   * Excludes on-time responses already claimed by POST /spot-check while ONNX runs.
+   */
   expireOverdueSpotChecks(attemptId: string, nowMs: number): string[] {
     const overdue = this.db
       .select({ id: spotChecks.id })
@@ -212,6 +216,7 @@ export class SpotCheckScheduler {
         and(
           eq(spotChecks.attemptId, attemptId),
           eq(spotChecks.status, 'PENDING'),
+          isNull(spotChecks.respondedAt),
           lt(spotChecks.deadlineAt, nowMs),
         ),
       )
@@ -222,7 +227,13 @@ export class SpotCheckScheduler {
       this.db
         .update(spotChecks)
         .set({ status: 'MISSED' })
-        .where(eq(spotChecks.id, row.id))
+        .where(
+          and(
+            eq(spotChecks.id, row.id),
+            eq(spotChecks.status, 'PENDING'),
+            isNull(spotChecks.respondedAt),
+          ),
+        )
         .run();
       missedIds.push(row.id);
     }
@@ -243,13 +254,47 @@ export class SpotCheckScheduler {
       return undefined;
     }
 
+    // If an unclaimed PENDING spot-check already exists and still has time left,
+    // re-send its prompt with remaining deadline (WITHOUT extending original deadlineAt)
+    // so a dropped heartbeat HTTP response is cleanly recoverable on the next heartbeat.
     const existingPending = this.db
-      .select({ id: spotChecks.id })
+      .select({
+        id: spotChecks.id,
+        nonce: spotChecks.nonce,
+        livenessType: spotChecks.livenessType,
+        expectedParamsJson: spotChecks.expectedParamsJson,
+        deadlineAt: spotChecks.deadlineAt,
+        respondedAt: spotChecks.respondedAt,
+      })
       .from(spotChecks)
       .where(and(eq(spotChecks.attemptId, attemptId), eq(spotChecks.status, 'PENDING')))
       .get();
+
     if (existingPending) {
-      return undefined;
+      if (existingPending.respondedAt !== null) {
+        return undefined; // Already claimed and undergoing ONNX verification
+      }
+      const remainingMs = existingPending.deadlineAt - nowMs;
+      if (remainingMs <= 0) {
+        return undefined;
+      }
+      let tintRgb: [number, number, number] | undefined;
+      try {
+        const parsed = JSON.parse(existingPending.expectedParamsJson) as {
+          tintRgb?: [number, number, number];
+        };
+        if (Array.isArray(parsed.tintRgb) && parsed.tintRgb.length === 3) {
+          tintRgb = parsed.tintRgb;
+        }
+      } catch {
+        tintRgb = undefined;
+      }
+      return {
+        nonce: existingPending.nonce,
+        livenessType: existingPending.livenessType,
+        deadlineMs: remainingMs,
+        ...(tintRgb ? { tintRgb } : {}),
+      };
     }
 
     let remaining = this.schedules.get(attemptId);

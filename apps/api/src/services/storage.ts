@@ -14,6 +14,10 @@ export interface EvidenceStorageOptions {
   sqlite: SqliteConnection;
   evidenceDir: string;
   encKeyV1Hex: string;
+  /** Authoritative server clock for computing expiresAt = now + 30d. Defaults to Date.now. */
+  nowFn?: () => number;
+  /** Optional error observer for isolated per-file purge failures. */
+  onPurgeError?: (assetId: string, err: unknown) => void;
 }
 
 const KEY_VERSION_V1 = 'v1';
@@ -57,17 +61,20 @@ async function unlinkIfExists(filePath: string): Promise<void> {
  * AES-256-GCM encrypted WebP evidence store implementing frozen Seam 2 (`EvidenceStorageService`).
  * - Enforces <= 51_200 bytes and RIFF....WEBP magic bytes.
  * - Binds ciphertext to (attemptId, assetId, keyVersion) via GCM AAD.
- * - Stores ciphertext under UUID filenames outside webroot.
- * - Enforces max 8 EVENT snapshots per attempt via priority eviction (P1 highest .. P6 lowest).
- * - Purges >24h FINALIZED embeddings and >30d non-held assets while preserving legalHold=true
- *   and never deleting audit_actions.
+ * - Computes expiresAt strictly from authoritative server storage time (now + 30d).
+ * - Protects legalHold=true attempts during BOTH 8-EVENT cap eviction AND hourly TTL purge.
+ * - Reconciles unreferenced/orphaned .enc files on disk during purge so failed unlinks or
+ *   partial writes never escape 30-day retention.
  */
 export function createEvidenceStorageService(
   options: EvidenceStorageOptions,
 ): EvidenceStorageService {
-  const { db, sqlite, evidenceDir } = options;
+  const { db, sqlite, evidenceDir, nowFn = () => Date.now(), onPurgeError } = options;
   const keyV1 = parseKeyHex(options.encKeyV1Hex);
   fs.mkdirSync(evidenceDir, { recursive: true });
+
+  // Tracks storageKeys currently mid-write so concurrent purge reconciliation never touches them
+  const activeWriteKeys = new Set<string>();
 
   return {
     async saveEncryptedEvidence(params) {
@@ -97,74 +104,92 @@ export function createEvidenceStorageService(
       const authTag = cipher.getAuthTag();
 
       const filePath = resolveSafeStoragePath(evidenceDir, storageKey);
-      const expiresAt = capturedAt + SCORING_CONFIG_V1.evidenceRetentionMs;
-
-      await fsPromises.mkdir(evidenceDir, { recursive: true });
-      await fsPromises.writeFile(filePath, ciphertext, { mode: 0o600 });
+      // Authoritative server storage time + 30d retention (capturedAt preserved strictly as metadata)
+      const expiresAt = nowFn() + SCORING_CONFIG_V1.evidenceRetentionMs;
 
       const filesToUnlink: string[] = [];
-
-      const commitTx = sqlite.transaction(() => {
-        if (kind === 'EVENT') {
-          const existingEvents = db
-            .select({
-              id: evidenceAssets.id,
-              priorityRank: evidenceAssets.priorityRank,
-              storageKey: evidenceAssets.storageKey,
-              capturedAt: evidenceAssets.capturedAt,
-            })
-            .from(evidenceAssets)
-            .where(
-              and(
-                eq(evidenceAssets.attemptId, attemptId),
-                eq(evidenceAssets.kind, 'EVENT'),
-                isNull(evidenceAssets.purgedAt),
-              ),
-            )
-            // Lowest priority first (highest rank number), then oldest capturedAt
-            .orderBy(desc(evidenceAssets.priorityRank), asc(evidenceAssets.capturedAt))
-            .all();
-
-          if (existingEvents.length >= SCORING_CONFIG_V1.maxEventSnapshotsPerAttempt) {
-            const victim = existingEvents[0]!;
-            if (priorityRank > victim.priorityRank) {
-              throw new Error(
-                `EVENT_SNAPSHOT_CAP_REACHED: incoming priority P${priorityRank} lower than lowest stored P${victim.priorityRank}`,
-              );
-            }
-            db.delete(evidenceAssets).where(eq(evidenceAssets.id, victim.id)).run();
-            filesToUnlink.push(resolveSafeStoragePath(evidenceDir, victim.storageKey));
-          }
-        }
-
-        db.insert(evidenceAssets)
-          .values({
-            id: assetId,
-            attemptId,
-            eventId,
-            kind,
-            priorityRank,
-            reason,
-            storageKey,
-            keyVersion: KEY_VERSION_V1,
-            ivHex: iv.toString('hex'),
-            authTagHex: authTag.toString('hex'),
-            sha256,
-            sizeBytes: webpBuffer.byteLength,
-            capturedAt,
-            expiresAt,
-            purgedAt: null,
-          })
-          .run();
-      });
+      activeWriteKeys.add(storageKey);
 
       try {
+        await fsPromises.mkdir(evidenceDir, { recursive: true });
+        await fsPromises.writeFile(filePath, ciphertext, { mode: 0o600 });
+
+        const commitTx = sqlite.transaction(() => {
+          if (kind === 'EVENT') {
+            const attemptRow = db
+              .select({ legalHold: attempts.legalHold })
+              .from(attempts)
+              .where(eq(attempts.id, attemptId))
+              .get();
+
+            const existingEvents = db
+              .select({
+                id: evidenceAssets.id,
+                priorityRank: evidenceAssets.priorityRank,
+                storageKey: evidenceAssets.storageKey,
+                capturedAt: evidenceAssets.capturedAt,
+              })
+              .from(evidenceAssets)
+              .where(
+                and(
+                  eq(evidenceAssets.attemptId, attemptId),
+                  eq(evidenceAssets.kind, 'EVENT'),
+                  isNull(evidenceAssets.purgedAt),
+                ),
+              )
+              .orderBy(desc(evidenceAssets.priorityRank), asc(evidenceAssets.capturedAt))
+              .all();
+
+            if (existingEvents.length >= SCORING_CONFIG_V1.maxEventSnapshotsPerAttempt) {
+              // Preserve held evidence: NEVER evict or delete snapshots for legalHold attempts
+              if (attemptRow?.legalHold) {
+                throw new Error(
+                  'LEGAL_HOLD_ACTIVE: cannot evict existing EVENT evidence while attempt is on legal hold',
+                );
+              }
+              const victim = existingEvents[0]!;
+              if (priorityRank > victim.priorityRank) {
+                throw new Error(
+                  `EVENT_SNAPSHOT_CAP_REACHED: incoming priority P${priorityRank} lower than lowest stored P${victim.priorityRank}`,
+                );
+              }
+              db.delete(evidenceAssets).where(eq(evidenceAssets.id, victim.id)).run();
+              filesToUnlink.push(resolveSafeStoragePath(evidenceDir, victim.storageKey));
+            }
+          }
+
+          db.insert(evidenceAssets)
+            .values({
+              id: assetId,
+              attemptId,
+              eventId,
+              kind,
+              priorityRank,
+              reason,
+              storageKey,
+              keyVersion: KEY_VERSION_V1,
+              ivHex: iv.toString('hex'),
+              authTagHex: authTag.toString('hex'),
+              sha256,
+              sizeBytes: webpBuffer.byteLength,
+              capturedAt,
+              expiresAt,
+              purgedAt: null,
+            })
+            .run();
+        });
+
         commitTx.immediate();
       } catch (err) {
+        // Cleans up partial file on writeFile failure AND full file on DB transaction failure
         await unlinkIfExists(filePath).catch(() => {});
         throw err;
+      } finally {
+        activeWriteKeys.delete(storageKey);
       }
 
+      // Attempt immediate unlink of evicted victim; any transient failure is automatically
+      // retried by orphan reconciliation in purgeExpiredEvidence().
       for (const victimPath of filesToUnlink) {
         await unlinkIfExists(victimPath).catch(() => {});
       }
@@ -251,7 +276,6 @@ export function createEvidenceStorageService(
 
     async purgeExpiredEvidence(nowMs) {
       // 1) Purge enrollmentEmbeddingJson for FINALIZED attempts > 24h after finalization.
-      // Prefer authoritative ATTEMPT_FINALIZED audit timestamp when present; fallback to submittedAt/endsAt.
       const embeddingCutoff = nowMs - SCORING_CONFIG_V1.embeddingRetentionMs;
       const finalizedWithEmbeddings = db
         .select({
@@ -295,30 +319,90 @@ export function createEvidenceStorageService(
       });
       purgeEmbTx.immediate();
 
-      // 2) Purge expired evidence_assets (>30d) ONLY when attempt.legalHold === false
-      const expiredRows = db
+      // 2) Purge expired evidence_assets (>30d) with per-row atomic legal_hold verification
+      //    and per-file error isolation so one failing file never stalls unrelated attempts.
+      const expiredCandidates = db
         .select({
           id: evidenceAssets.id,
           storageKey: evidenceAssets.storageKey,
-          legalHold: attempts.legalHold,
         })
         .from(evidenceAssets)
-        .innerJoin(attempts, eq(evidenceAssets.attemptId, attempts.id))
         .where(and(isNull(evidenceAssets.purgedAt), lte(evidenceAssets.expiresAt, nowMs)))
         .all();
 
       let purgedAssets = 0;
-      for (const row of expiredRows) {
-        if (row.legalHold) {
-          continue; // Protected by DPDP appeal / legal hold
+      const claimForPurgeStmt = sqlite.prepare(
+        `UPDATE evidence_assets
+         SET purged_at = ?
+         WHERE id = ?
+           AND purged_at IS NULL
+           AND EXISTS (
+             SELECT 1 FROM attempts
+             WHERE attempts.id = evidence_assets.attempt_id
+               AND attempts.legal_hold = 0
+           )`,
+      );
+      const revertPurgeClaimStmt = sqlite.prepare(
+        `UPDATE evidence_assets SET purged_at = NULL WHERE id = ? AND purged_at = ?`,
+      );
+
+      for (const row of expiredCandidates) {
+        // Atomically verify legal_hold = 0 and claim the row BEFORE unlinking its file
+        let claimed = false;
+        sqlite
+          .transaction(() => {
+            const res = claimForPurgeStmt.run(nowMs, row.id);
+            claimed = res.changes === 1;
+          })
+          .immediate();
+
+        if (!claimed) {
+          continue; // Protected by legalHold or already claimed
         }
+
         const filePath = resolveSafeStoragePath(evidenceDir, row.storageKey);
-        await unlinkIfExists(filePath);
-        db.update(evidenceAssets)
-          .set({ purgedAt: nowMs })
-          .where(eq(evidenceAssets.id, row.id))
-          .run();
-        purgedAssets++;
+        try {
+          await unlinkIfExists(filePath);
+          purgedAssets++;
+        } catch (err) {
+          // Revert claim so future purge runs retry this file, without blocking other rows
+          sqlite
+            .transaction(() => {
+              revertPurgeClaimStmt.run(row.id, nowMs);
+            })
+            .immediate();
+          onPurgeError?.(row.id, err);
+        }
+      }
+
+      // 3) Reconcile orphaned .enc files on disk (from crashed writes or transient failed evictions)
+      //    excluding any active in-flight writes and any storageKey referenced by an unpurged row.
+      try {
+        const entries = await fsPromises.readdir(evidenceDir);
+        const liveKeys = new Set(
+          db
+            .select({ storageKey: evidenceAssets.storageKey })
+            .from(evidenceAssets)
+            .where(isNull(evidenceAssets.purgedAt))
+            .all()
+            .map((r) => r.storageKey),
+        );
+
+        for (const entry of entries) {
+          if (!entry.endsWith('.enc')) continue;
+          const key = entry.slice(0, -4);
+          if (!UUID_REGEX.test(key)) continue;
+          if (liveKeys.has(key) || activeWriteKeys.has(key)) continue;
+
+          const orphanPath = resolveSafeStoragePath(evidenceDir, key);
+          try {
+            await unlinkIfExists(orphanPath);
+          } catch (err) {
+            onPurgeError?.(`orphan:${key}`, err);
+          }
+        }
+      } catch (err) {
+        onPurgeError?.('orphan_reconcile', err);
       }
 
       return { purgedAssets, purgedEmbeddings };

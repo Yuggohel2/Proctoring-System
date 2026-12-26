@@ -174,6 +174,7 @@ describe('createDpdpPurgeCron', () => {
         sqlite,
         evidenceDir: tmpDir,
         encKeyV1Hex: TEST_KEY_HEX,
+        nowFn: () => oldCapture,
       });
 
       const normalAsset = await storage.saveEncryptedEvidence({
@@ -218,6 +219,44 @@ describe('createDpdpPurgeCron', () => {
       expect(normalRow.enrollmentEmbeddingJson).toBeNull();
       expect(heldRow.enrollmentEmbeddingJson).toBeNull();
       expect(db.select().from(auditActions).all()).toHaveLength(2);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('releases inFlight guard and forwards error when injected nowFn throws', async () => {
+    let shouldThrow = true;
+    const errors: unknown[] = [];
+    const { db, sqlite } = openDatabase(':memory:');
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'proctor-dpdp-err-'));
+    tempDirs.push(tmpDir);
+    try {
+      const storage = createEvidenceStorageService({
+        db,
+        sqlite,
+        evidenceDir: tmpDir,
+        encKeyV1Hex: TEST_KEY_HEX,
+      });
+      const cron = createDpdpPurgeCron({
+        evidenceStorage: storage,
+        nowFn: () => {
+          if (shouldThrow) throw new Error('clock_fault');
+          return 1_750_000_000_000;
+        },
+        onError: (err) => errors.push(err),
+      });
+
+      await expect(cron.runOnce()).rejects.toThrow('clock_fault');
+      expect(errors).toHaveLength(1);
+
+      // Subsequent run must recover (inFlight was released in finally)
+      shouldThrow = false;
+      const summary = await cron.runOnce();
+      expect(summary).toEqual({
+        purgedAssets: 0,
+        purgedEmbeddings: 0,
+        executedAt: 1_750_000_000_000,
+      });
     } finally {
       sqlite.close();
     }

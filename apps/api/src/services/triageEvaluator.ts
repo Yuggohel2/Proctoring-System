@@ -42,9 +42,9 @@ export interface TriageEvaluationResult {
 
 /**
  * Events whose RED vs AMBER escalation is governed by count/duration rules in Section 6.2
- * rather than unconditionally triggering RED on a single occurrence even if client tagged HARD:
+ * rather than unconditionally triggering RED on a single occurrence even if tagged HARD:
  * - external_code_paste: 1 -> AMBER, >= 2 -> RED
- * - tab_blur / fullscreen_exit: 1-2 -> AMBER, >= 3 -> RED
+ * - tab_blur / fullscreen_exit: 1-2 -> AMBER, >= 3 -> RED (accidental <3s Esc fullscreen_exit stays INFO)
  * - face_missing: >= 8s (1-2x) -> SOFT, >= 20s or >= 3x -> RED
  */
 const COUNT_OR_DURATION_GATED_EVENTS = new Set([
@@ -53,6 +53,56 @@ const COUNT_OR_DURATION_GATED_EVENTS = new Set([
   'fullscreen_exit',
   'face_missing',
 ]);
+
+/** Events that are ALWAYS HARD per Section 6.2 regardless of client-claimed severity. */
+const MANDATORY_HARD_EVENTS = new Set([
+  'erp_enrollment_mismatch',
+  'server_spot_check_fail',
+  'identity_mismatch',
+  'static_or_looped_video',
+  'concurrent_session_detected',
+  'worker_or_camera_tamper',
+  'multi_face',
+  'camera_device_switched',
+  'automation_driver_detected',
+  'dom_tamper_watermark_removed',
+  'blur_then_external_paste',
+]);
+
+/** Events that are at least SOFT and must NEVER be bypassed by a client-supplied INFO severity. */
+const NON_INFO_SCORED_EVENTS = new Set([
+  'external_code_paste',
+  'tab_blur',
+  'face_missing',
+  'head_away',
+  'audio_visual_speech',
+  'network_drop',
+  'multi_monitor_detected',
+  'virtual_camera_suspected',
+  'erp_low_confidence_match',
+  'liveness_luminance_low_delta',
+]);
+
+/**
+ * Normalizes event severity strictly by Section 6.2 rules so a tampered client cannot
+ * downgrade HARD or count-gated events to INFO. Preserves the documented accidental
+ * <3s Esc fullscreen_exit INFO exception.
+ */
+function normalizeEffectiveSeverity(ev: ViolationRowLike): 'HARD' | 'SOFT' | 'INFO' {
+  if (MANDATORY_HARD_EVENTS.has(ev.eventType)) {
+    return 'HARD';
+  }
+  if (ev.eventType === 'fullscreen_exit') {
+    if (ev.severity === 'INFO' && ev.durationMs < SCORING_CONFIG_V1.accidentalEscReenterMs) {
+      return 'INFO';
+    }
+    return ev.severity === 'HARD' ? 'HARD' : 'SOFT';
+  }
+  if (NON_INFO_SCORED_EVENTS.has(ev.eventType)) {
+    return ev.severity === 'INFO' ? 'SOFT' : ev.severity;
+  }
+  return ev.severity;
+}
 
 function parseAccommodations(rawJson: string | null | undefined): AccommodationFlags {
   if (!rawJson) {
@@ -112,7 +162,8 @@ export function evaluateEvents(
   let hasLuminanceLowDelta = false;
   let hasLuminanceCorroborator = false;
 
-  const eventTypeCounts: Record<string, number> = {};
+  // Prototype-free dictionary so event types like "constructor" or "__proto__" count cleanly
+  const eventTypeCounts: Record<string, number> = Object.create(null) as Record<string, number>;
   const redReasons: string[] = [];
   const amberReasons: string[] = [];
 
@@ -126,19 +177,20 @@ export function evaluateEvents(
       continue;
     }
 
+    const effectiveSeverity = normalizeEffectiveSeverity(ev);
     eventTypeCounts[ev.eventType] = (eventTypeCounts[ev.eventType] ?? 0) + 1;
 
-    if (ev.severity === 'INFO') {
+    if (effectiveSeverity === 'INFO') {
       infoCount++;
       continue;
     }
 
-    if (ev.severity === 'HARD' && !COUNT_OR_DURATION_GATED_EVENTS.has(ev.eventType)) {
+    if (effectiveSeverity === 'HARD' && !COUNT_OR_DURATION_GATED_EVENTS.has(ev.eventType)) {
       hardCount++;
       if (!redReasons.includes(`hard:${ev.eventType}`)) {
         redReasons.push(`hard:${ev.eventType}`);
       }
-    } else if (ev.severity === 'SOFT') {
+    } else if (effectiveSeverity === 'SOFT') {
       softCount++;
     }
 

@@ -47,8 +47,8 @@ export function createDpdpPurgeCron(options: DpdpPurgeCronOptions): DpdpPurgeCro
       return null;
     }
     inFlight = true;
-    const executedAt = overrideNowMs ?? nowFn();
     try {
+      const executedAt = overrideNowMs ?? nowFn();
       const result = await evidenceStorage.purgeExpiredEvidence(executedAt);
       const summary: DpdpPurgeSummary = {
         purgedAssets: result.purgedAssets,

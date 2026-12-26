@@ -18,12 +18,12 @@ const TEST_KEY_HEX = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d
 
 const tempDirs: string[] = [];
 
-async function setupStorageHarness() {
+async function setupStorageHarness(options?: { nowFn?: () => number }) {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'proctor-storage-test-'));
   tempDirs.push(tmpDir);
   const { db, sqlite } = openDatabase(':memory:');
 
-  const now = Date.now();
+  const now = options?.nowFn ? options.nowFn() : Date.now();
   db.insert(users)
     .values([
       {
@@ -102,6 +102,7 @@ async function setupStorageHarness() {
     sqlite,
     evidenceDir: tmpDir,
     encKeyV1Hex: TEST_KEY_HEX,
+    nowFn: options?.nowFn,
   });
 
   return { db, sqlite, storage, tmpDir, now };
@@ -225,17 +226,92 @@ describe('createEvidenceStorageService (AES-256-GCM + priority cap + DPDP purge)
     }
   });
 
-  it('purges >24h FINALIZED embeddings and >30d non-held assets while preserving legalHold=true', async () => {
+  it('preserves legalHold=true evidence during 8-EVENT cap eviction instead of deleting held snapshots', async () => {
     const { db, sqlite, storage, now } = await setupStorageHarness();
     try {
-      const oldCapture = now - SCORING_CONFIG_V1.evidenceRetentionMs - 10_000;
+      for (let i = 0; i < 8; i++) {
+        await storage.saveEncryptedEvidence({
+          attemptId: 'att-1',
+          kind: 'EVENT',
+          priorityRank: 5,
+          reason: `head_away_${i}`,
+          webpBuffer: VALID_WEBP,
+          capturedAt: now + i * 1000,
+        });
+      }
+
+      db.update(attempts).set({ legalHold: true }).where(eq(attempts.id, 'att-1')).run();
+
+      await expect(
+        storage.saveEncryptedEvidence({
+          attemptId: 'att-1',
+          kind: 'EVENT',
+          priorityRank: 1,
+          reason: 'identity_mismatch',
+          webpBuffer: VALID_WEBP,
+          capturedAt: now + 9000,
+        }),
+      ).rejects.toThrow(/LEGAL_HOLD_ACTIVE/);
+
+      const remaining = db
+        .select()
+        .from(evidenceAssets)
+        .where(eq(evidenceAssets.attemptId, 'att-1'))
+        .all();
+      expect(remaining).toHaveLength(8);
+      expect(remaining.some((r) => r.reason === 'head_away_0')).toBe(true);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('computes expiresAt from authoritative server storage time (not capturedAt) and reconciles orphan .enc files', async () => {
+    const baseTime = 1_750_000_000_000;
+    let clock = baseTime;
+    const { db, sqlite, storage, tmpDir } = await setupStorageHarness({ nowFn: () => clock });
+    try {
+      // Delayed upload: captured 1 hour ago, stored at baseTime
       const saved = await storage.saveEncryptedEvidence({
         attemptId: 'att-1',
         kind: 'EVENT',
         priorityRank: 2,
         reason: 'multi_face',
         webpBuffer: VALID_WEBP,
-        capturedAt: oldCapture,
+        capturedAt: baseTime - 3_600_000,
+      });
+
+      const row = db.select().from(evidenceAssets).where(eq(evidenceAssets.id, saved.assetId)).get()!;
+      expect(row.capturedAt).toBe(baseTime - 3_600_000);
+      expect(row.expiresAt).toBe(baseTime + SCORING_CONFIG_V1.evidenceRetentionMs);
+
+      // Plant an unreferenced orphaned .enc file on disk -> purge must reconcile and remove it
+      const orphanKey = crypto.randomUUID();
+      const orphanPath = path.join(tmpDir, `${orphanKey}.enc`);
+      await fs.writeFile(orphanPath, Buffer.from('orphan-ciphertext'));
+
+      await storage.purgeExpiredEvidence(baseTime + 1_000);
+      await expect(fs.access(orphanPath)).rejects.toThrow();
+
+      // Saved asset is still alive (not yet 30d after baseTime)
+      const stillAlive = await storage.readDecryptedEvidence(saved.assetId);
+      expect(stillAlive.webpBuffer.equals(VALID_WEBP)).toBe(true);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('purges >24h FINALIZED embeddings and >30d non-held assets while preserving legalHold=true', async () => {
+    const now = 1_750_000_000_000;
+    const oldStoreTime = now - SCORING_CONFIG_V1.evidenceRetentionMs - 10_000;
+    const { db, sqlite, storage } = await setupStorageHarness({ nowFn: () => oldStoreTime });
+    try {
+      const saved = await storage.saveEncryptedEvidence({
+        attemptId: 'att-1',
+        kind: 'EVENT',
+        priorityRank: 2,
+        reason: 'multi_face',
+        webpBuffer: VALID_WEBP,
+        capturedAt: oldStoreTime,
       });
 
       // Mark attempt FINALIZED > 24h ago AND legalHold = true
