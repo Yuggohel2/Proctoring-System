@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
+import { CANONICAL_SFACE_5PTS } from '@proctor/shared';
 import sharp from 'sharp';
 import { describe, expect, it } from 'vitest';
 import {
@@ -92,6 +93,28 @@ describe('serverFaceVerifier pure helpers', () => {
     );
     const fakeWebpHeader = Buffer.from('RIFF\x00\x00\x00\x00WEBP', 'binary');
     expect(hasWebpMagicBytes(fakeWebpHeader)).toBe(true);
+  });
+
+  it('writes SFace NCHW tensor planes in RGB order (matching OpenCV swapRB=true)', () => {
+    const width = 128;
+    const height = 128;
+    const data = new Uint8Array(width * height * 3);
+    for (let i = 0; i < width * height; i++) {
+      data[i * 3] = 200; // R
+      data[i * 3 + 1] = 100; // G
+      data[i * 3 + 2] = 50; // B
+    }
+    const tensor = warpFaceToSfaceTensor(
+      { data, width, height, channels: 3 },
+      CANONICAL_SFACE_5PTS,
+    );
+    expect(tensor.dims).toEqual([1, 3, 112, 112]);
+    const planeSize = 112 * 112;
+    const center = 56 * 112 + 56;
+    const arr = tensor.data as Float32Array;
+    expect(arr[center]).toBeCloseTo(200, 1); // R plane
+    expect(arr[planeSize + center]).toBeCloseTo(100, 1); // G plane
+    expect(arr[2 * planeSize + center]).toBeCloseTo(50, 1); // B plane
   });
 });
 

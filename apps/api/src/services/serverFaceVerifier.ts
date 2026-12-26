@@ -178,14 +178,18 @@ class AsyncSemaphore {
   async run<T>(fn: () => Promise<T>): Promise<T> {
     if (this.active >= this.maxConcurrent) {
       await new Promise<void>((resolve) => this.queue.push(resolve));
+    } else {
+      this.active++;
     }
-    this.active++;
     try {
       return await fn();
     } finally {
-      this.active--;
       const next = this.queue.shift();
-      if (next) next();
+      if (next) {
+        next();
+      } else {
+        this.active--;
+      }
     }
   }
 }
@@ -452,7 +456,7 @@ export function decodeYuNetOutputs(
 }
 
 /**
- * Warps a raw RGB image onto a 112x112 NCHW BGR float32 [0..255] tensor for SFace
+ * Warps a raw RGB image onto a 112x112 NCHW RGB float32 [0..255] tensor for SFace
  * using frozen @proctor/shared estimateUmeyama2D + bilinear resampling.
  */
 export function warpFaceToSfaceTensor(
@@ -512,10 +516,10 @@ export function warpFaceToSfaceTensor(
         w01 * sample(x0, y0 + 1, 2) +
         w11 * sample(x0 + 1, y0 + 1, 2);
 
-      // SFace expects NCHW BGR [0, 255]
-      nchw[dstIdx] = b;
+      // OpenCV FaceRecognizerSF::feature calls blobFromImage(..., swapRB=true) -> NCHW RGB [0, 255]
+      nchw[dstIdx] = r;
       nchw[planeSize + dstIdx] = g;
-      nchw[2 * planeSize + dstIdx] = r;
+      nchw[2 * planeSize + dstIdx] = b;
     }
   }
 
