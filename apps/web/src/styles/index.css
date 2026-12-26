@@ -1,0 +1,36 @@
+@import "tailwindcss";
+
+:root {
+  --bg-paper: #f7f5f0;
+  --surface: #ffffff;
+  --ink: #111827;
+  --accent-primary: #2563eb;
+  --accent-amber-btn: #facc15;
+  --triage-green: #22c55e;
+  --triage-amber: #f59e0b;
+  --triage-red: #ef4444;
+  --code-slate: #0f172a;
+}
+
+.nb-card {
+  background: var(--surface);
+  border: 2px solid var(--ink);
+  box-shadow: 3px 3px 0 var(--ink);
+}
+
+.nb-button {
+  border: 2px solid var(--ink);
+  box-shadow: 3px 3px 0 var(--ink);
+  transition: transform 80ms ease, box-shadow 80ms ease;
+}
+
+.nb-button:active {
+  transform: translate(2px, 2px);
+  box-shadow: 1px 1px 0 var(--ink);
+}
+
+@media print {
+  body {
+    display: none !important;
+  }
+}

@@ -1,0 +1,35 @@
+# Production reverse proxy for self-hosted deployment on Yug's device.
+# Serves apps/web/dist and proxies /api/* to Fastify on ONE single HTTPS origin.
+#
+# Usage (Campus LAN with mkcert):
+#   caddy run --config deploy/Caddyfile
+#
+# Usage (Remote HTTPS via cloudflared):
+#   Replace `:443` / `tls internal` with `:8080` and point `cloudflared tunnel --url http://127.0.0.1:8080`
+
+:443 {
+	tls internal
+
+	header {
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Embedder-Policy "require-corp"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(self), microphone=(self), fullscreen=(self)"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; frame-src 'none'; img-src 'self' blob: data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none';"
+		-Server
+	}
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:3001 {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {hostport}
+		}
+	}
+
+	handle {
+		root * apps/web/dist
+		try_files {path} /index.html
+		file_server
+	}
+}

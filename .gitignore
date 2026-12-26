@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Local secrets & runtime data
+.env
+.env.local
+.env.*.local
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# ML model weights & WASM runtime (downloaded via `pnpm setup:models`)
+apps/api/models/*.onnx
+apps/web/public/ml/*.onnx
+apps/web/public/ml/*.task
+apps/web/public/ml/wasm/
+
+# Test & benchmark artifacts
+playwright-report/
+test-results/
+coverage/
+bench/clips/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log

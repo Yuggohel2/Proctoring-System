@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-26T04:20:20.336Z",
+  "models": {
+    "face_landmarker": {
+      "filename": "face_landmarker.task",
+      "sizeBytes": 3758596,
+      "sha256": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
+      "sourceUrl": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+      "destinations": [
+        "apps/web/public/ml/face_landmarker.task"
+      ]
+    },
+    "sface_int8": {
+      "filename": "face_recognition_sface_2021dec_int8.onnx",
+      "sizeBytes": 9896933,
+      "sha256": "2b0e941e6f16cc048c20aee0c8e31f569118f65d702914540f7bfdc14048d78a",
+      "sourceUrl": "https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec_int8.onnx",
+      "destinations": [
+        "apps/web/public/ml/face_recognition_sface_2021dec_int8.onnx",
+        "apps/api/models/face_recognition_sface_2021dec_int8.onnx"
+      ]
+    },
+    "yunet_2023mar": {
+      "filename": "face_detection_yunet_2023mar.onnx",
+      "sizeBytes": 232589,
+      "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+      "sourceUrl": "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
+      "destinations": [
+        "apps/api/models/face_detection_yunet_2023mar.onnx"
+      ]
+    },
+    "silero_vad": {
+      "filename": "silero_vad.onnx",
+      "sizeBytes": 2204103,
+      "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+      "sourceUrl": "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx",
+      "destinations": [
+        "apps/web/public/ml/silero_vad.onnx"
+      ]
+    }
+  }
+}

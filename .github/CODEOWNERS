@@ -1,0 +1,9 @@
+# Frozen contract files — require Tech Lead (Yug) approval on all PRs
+/packages/shared/ @Yuggohel2
+/apps/api/src/db/schema.ts @Yuggohel2
+/apps/api/src/contracts/ @Yuggohel2
+/apps/web/src/contracts/ @Yuggohel2
+/apps/web/src/lib/apiClient.ts @Yuggohel2
+/scripts/setup-models.mjs @Yuggohel2
+/.github/ @Yuggohel2
+/AGENTS.md @Yuggohel2

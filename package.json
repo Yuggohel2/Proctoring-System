@@ -1,0 +1,28 @@
+{
+  "name": "proctoring-system",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.31.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev:api": "pnpm --filter @proctor/api dev",
+    "dev:web": "pnpm --filter @proctor/web dev",
+    "build": "pnpm --filter @proctor/shared build && pnpm --filter @proctor/api build && pnpm --filter @proctor/web build",
+    "typecheck": "pnpm --filter @proctor/shared build && pnpm --filter @proctor/shared typecheck && pnpm --filter @proctor/api typecheck && pnpm --filter @proctor/web typecheck",
+    "test": "vitest run",
+    "test:security": "vitest run tests/security",
+    "test:integration": "vitest run tests/integration",
+    "setup:models": "node scripts/setup-models.mjs",
+    "check:no-mocks": "node scripts/check-no-mocks.mjs",
+    "seed": "pnpm --filter @proctor/api seed"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.50.0",
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}
