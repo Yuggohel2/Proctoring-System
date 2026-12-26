@@ -1,24 +1,31 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import type SharpType from 'sharp';
 import {
   OnnxServerFaceVerifier,
-  composeSideBySideWebp,
   computeMeanLuma,
   cosineSimilarity,
   decodeImageToRgb,
   type Point2D,
 } from '../apps/api/src/services/serverFaceVerifier.js';
 
+const apiRequire = createRequire(new URL('../apps/api/package.json', import.meta.url));
+const sharp = apiRequire('sharp') as typeof SharpType;
+
 interface ParityReport {
   models: {
     yunetSha256: string;
     sfaceSha256: string;
   };
+  isSimulatedWebParity: boolean;
   samePersonCosineNode: number;
   diffPersonCosineNode: number;
   samePersonCosineWeb: number;
   crossPipelineDelta: number;
+  crossRuntimeSameFrameCosine: number | null;
+  crossRuntimeSamePersonCosine: number | null;
   multiFaceDetectedCount: number;
   passed: boolean;
 }
@@ -43,6 +50,29 @@ function perturbKeypointsDeterministic(
     x: pt.x + offsets[i]![0] * maxDeltaPx,
     y: pt.y + offsets[i]![1] * maxDeltaPx,
   }));
+}
+
+async function composeSideBySideWebp(
+  imgAPath: string,
+  imgBPath: string,
+  outPath: string,
+): Promise<void> {
+  const aBuf = await sharp(imgAPath).resize(320, 320, { fit: 'cover' }).toBuffer();
+  const bBuf = await sharp(imgBPath).resize(320, 320, { fit: 'cover' }).toBuffer();
+  await sharp({
+    create: {
+      width: 640,
+      height: 320,
+      channels: 3,
+      background: { r: 240, g: 240, b: 240 },
+    },
+  })
+    .composite([
+      { input: aBuf, left: 0, top: 0 },
+      { input: bBuf, left: 320, top: 0 },
+    ])
+    .webp({ quality: 80 })
+    .toFile(outPath);
 }
 
 async function main(): Promise<void> {
@@ -128,14 +158,23 @@ async function main(): Promise<void> {
   const samePersonCosineNode = cosineSimilarity(embA1Node, embA2Node);
   const diffPersonCosineNode = cosineSimilarity(embA1Node, embB1Node);
 
+  let isSimulatedWebParity = false;
   let samePersonCosineWeb: number;
+  let crossRuntimeSameFrameCosine: number | null = null;
+  let crossRuntimeSamePersonCosine: number | null = null;
+
   const webEmbeddingsPath = path.join(fixturesDir, 'web_embeddings.json');
   try {
     const raw = await fs.readFile(webEmbeddingsPath, 'utf8');
     const parsed = JSON.parse(raw) as { personA_1: number[]; personA_2: number[] };
     samePersonCosineWeb = cosineSimilarity(parsed.personA_1, parsed.personA_2);
-    console.log('Using live browser MediaPipe+SFace embeddings from data/fixtures/web_embeddings.json');
+    crossRuntimeSameFrameCosine = cosineSimilarity(parsed.personA_1, embA1Node);
+    crossRuntimeSamePersonCosine = cosineSimilarity(parsed.personA_2, embA1Node);
+    console.log(
+      'Using LIVE browser MediaPipe+SFace embeddings from data/fixtures/web_embeddings.json (isSimulatedWebParity=false)',
+    );
   } catch {
+    isSimulatedWebParity = true;
     const embA1Web = await verifier.extractEmbedding(
       imgA1,
       perturbKeypointsDeterministic(facesA1[0]!.keypoints),
@@ -145,7 +184,9 @@ async function main(): Promise<void> {
       perturbKeypointsDeterministic(facesA2[0]!.keypoints),
     );
     samePersonCosineWeb = cosineSimilarity(embA1Web, embA2Web);
-    console.log('Using simulated orbital landmark parity check (drop data/fixtures/web_embeddings.json for live browser comparison)');
+    console.log(
+      '[SIMULATED WEB PARITY] data/fixtures/web_embeddings.json not found — pending real browser embeddings from Samiya (isSimulatedWebParity=true)',
+    );
   }
 
   const crossPipelineDelta = Math.abs(samePersonCosineWeb - samePersonCosineNode);
@@ -175,6 +216,14 @@ async function main(): Promise<void> {
   console.log(`Same-person cosine (Node): ${samePersonCosineNode.toFixed(4)} (gate > 0.60)`);
   console.log(`Diff-person cosine (Node): ${diffPersonCosineNode.toFixed(4)} (gate < 0.20)`);
   console.log(`Cross-pipeline |cosWeb - cosNode|: ${crossPipelineDelta.toFixed(4)} (gate < 0.03)`);
+  if (!isSimulatedWebParity) {
+    console.log(
+      `Direct cross-runtime same-frame cosine (webA1 vs nodeA1): ${crossRuntimeSameFrameCosine!.toFixed(4)} (gate > 0.95)`,
+    );
+    console.log(
+      `Direct cross-runtime same-person cosine (webA2 vs nodeA1): ${crossRuntimeSamePersonCosine!.toFixed(4)} (gate > 0.60)`,
+    );
+  }
   console.log(`Multi-face detected count: ${facesMulti.length} (gate === 2)`);
   console.log(
     `Enrollment (same person): band=${enrollRes.band}, erpCosine=${enrollRes.erpMatchCosine?.toFixed(4)}, serverMeanLuma=${enrollRes.serverMeanLuma.toFixed(1)}`,
@@ -190,10 +239,15 @@ async function main(): Promise<void> {
   );
   console.log(`A1 serverMeanLuma check: ${computeMeanLuma(imgA1).toFixed(1)}`);
 
+  const directCrossRuntimeOk = isSimulatedWebParity
+    ? true
+    : crossRuntimeSameFrameCosine! > 0.95 && crossRuntimeSamePersonCosine! > 0.6;
+
   const passed =
     samePersonCosineNode > 0.6 &&
     diffPersonCosineNode < 0.2 &&
     crossPipelineDelta < 0.03 &&
+    directCrossRuntimeOk &&
     facesMulti.length === 2 &&
     enrollRes.band === 'VERIFIED' &&
     proxyEnrollRes.band === 'MISMATCH_HARD' &&
@@ -202,10 +256,13 @@ async function main(): Promise<void> {
 
   const report: ParityReport = {
     models: { yunetSha256, sfaceSha256 },
+    isSimulatedWebParity,
     samePersonCosineNode,
     diffPersonCosineNode,
     samePersonCosineWeb,
     crossPipelineDelta,
+    crossRuntimeSameFrameCosine,
+    crossRuntimeSamePersonCosine,
     multiFaceDetectedCount: facesMulti.length,
     passed,
   };

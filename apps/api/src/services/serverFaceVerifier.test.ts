@@ -8,8 +8,10 @@ import {
   computeMeanLuma,
   cosineSimilarity,
   decodeImageToRgb,
+  hasValidKeypointGeometry,
   hasWebpMagicBytes,
   normalizeKeypointOrder,
+  warpFaceToSfaceTensor,
 } from './serverFaceVerifier.js';
 
 const ROOT_DIR = path.resolve(process.cwd());
@@ -22,6 +24,25 @@ const hasPortraitFixtures =
   fs.existsSync(path.join(FIXTURES_DIR, 'personA_1.webp')) &&
   fs.existsSync(path.join(FIXTURES_DIR, 'personA_2.webp')) &&
   fs.existsSync(path.join(FIXTURES_DIR, 'personB_1.webp'));
+
+async function buildInMemoryTwoFaceWebp(imgAPath: string, imgBPath: string): Promise<Buffer> {
+  const aBuf = await sharp(imgAPath).resize(320, 320, { fit: 'cover' }).toBuffer();
+  const bBuf = await sharp(imgBPath).resize(320, 320, { fit: 'cover' }).toBuffer();
+  return sharp({
+    create: {
+      width: 640,
+      height: 320,
+      channels: 3,
+      background: { r: 240, g: 240, b: 240 },
+    },
+  })
+    .composite([
+      { input: aBuf, left: 0, top: 0 },
+      { input: bBuf, left: 320, top: 0 },
+    ])
+    .webp({ quality: 75 })
+    .toBuffer();
+}
 
 describe('serverFaceVerifier pure helpers', () => {
   it('enforces eye0.x < eye1.x and mouth0.x < mouth1.x deterministically', () => {
@@ -36,6 +57,32 @@ describe('serverFaceVerifier pure helpers', () => {
     expect(swapped).toBe(true);
     expect(points[0].x).toBeLessThan(points[1].x);
     expect(points[3].x).toBeLessThan(points[4].x);
+    expect(hasValidKeypointGeometry(points)).toBe(true);
+  });
+
+  it('rejects degenerate collinear eye or mouth keypoints cleanly before Umeyama alignment', () => {
+    const collinearEyes = [
+      { x: 50, y: 40 },
+      { x: 50, y: 80 },
+      { x: 60, y: 60 },
+      { x: 40, y: 90 },
+      { x: 70, y: 90 },
+    ] as const;
+    const { points: eyePts } = normalizeKeypointOrder(collinearEyes);
+    expect(hasValidKeypointGeometry(eyePts)).toBe(false);
+
+    const collinearMouth = [
+      { x: 40, y: 50 },
+      { x: 80, y: 50 },
+      { x: 60, y: 70 },
+      { x: 60, y: 90 },
+      { x: 60, y: 95 },
+    ] as const;
+    const { points: mouthPts } = normalizeKeypointOrder(collinearMouth);
+    expect(hasValidKeypointGeometry(mouthPts)).toBe(false);
+
+    const dummyImg = { data: new Uint8Array(16 * 16 * 3), width: 16, height: 16, channels: 3 as const };
+    expect(() => warpFaceToSfaceTensor(dummyImg, eyePts)).toThrow(/Degenerate facial keypoints/);
   });
 
   it('rejects non-WebP buffers via RIFF....WEBP magic byte check', () => {
@@ -51,10 +98,8 @@ describe('serverFaceVerifier pure helpers', () => {
 describe.skipIf(!hasPortraitFixtures)(
   'OnnxServerFaceVerifier (real onnxruntime-node YuNet + SFace)',
   () => {
-    const verifier = new OnnxServerFaceVerifier({
-      yunetModelPath: path.join(MODELS_DIR, 'face_detection_yunet_2023mar.onnx'),
-      sfaceModelPath: path.join(MODELS_DIR, 'face_recognition_sface_2021dec_int8.onnx'),
-    });
+    // Exercise default import.meta.url-based model path resolution (works under pnpm dev:api too)
+    const verifier = new OnnxServerFaceVerifier();
 
     it('detects 1 face on single portrait and verifies same-person ERP enrollment', async () => {
       const enrollBuf = await fsPromises.readFile(path.join(FIXTURES_DIR, 'personA_1.webp'));
@@ -74,6 +119,45 @@ describe.skipIf(!hasPortraitFixtures)(
       expect(res.serverMeanLuma).toBeLessThanOrEqual(255);
     });
 
+    it('returns INVALID_FACE_COUNT with serverFaceCount=0 on blank WebP enrollment', async () => {
+      const blankWebp = await sharp({
+        create: {
+          width: 320,
+          height: 240,
+          channels: 3,
+          background: { r: 120, g: 120, b: 120 },
+        },
+      })
+        .webp({ quality: 75 })
+        .toBuffer();
+
+      const res = await verifier.verifyEnrollment({
+        enrollmentWebp: blankWebp,
+        erpPhotoPath: path.join(FIXTURES_DIR, 'personA_1.webp'),
+      });
+
+      expect(res.serverFaceCount).toBe(0);
+      expect(res.band).toBe('INVALID_FACE_COUNT');
+      expect(res.enrollmentEmbedding).toBeNull();
+      expect(res.erpMatchCosine).toBeNull();
+    });
+
+    it('returns INVALID_FACE_COUNT with serverFaceCount=2 on 2-face WebP enrollment', async () => {
+      const twoFaceBuf = await buildInMemoryTwoFaceWebp(
+        path.join(FIXTURES_DIR, 'personA_1.webp'),
+        path.join(FIXTURES_DIR, 'personB_1.webp'),
+      );
+
+      const res = await verifier.verifyEnrollment({
+        enrollmentWebp: twoFaceBuf,
+        erpPhotoPath: path.join(FIXTURES_DIR, 'personA_1.webp'),
+      });
+
+      expect(res.serverFaceCount).toBe(2);
+      expect(res.band).toBe('INVALID_FACE_COUNT');
+      expect(res.enrollmentEmbedding).toBeNull();
+    });
+
     it('flags proxy enrollment with MISMATCH_HARD', async () => {
       const proxyBuf = await fsPromises.readFile(path.join(FIXTURES_DIR, 'personB_1.webp'));
       const erpPath = path.join(FIXTURES_DIR, 'personA_1.webp');
@@ -86,6 +170,87 @@ describe.skipIf(!hasPortraitFixtures)(
       expect(res.serverFaceCount).toBe(1);
       expect(res.band).toBe('MISMATCH_HARD');
       expect(res.erpMatchCosine!).toBeLessThan(0.25);
+    });
+
+    it('handles SILENT_KEYFRAME spot-check: PASS same person, FAIL different person, FAIL 2 faces', async () => {
+      const personA1Path = path.join(FIXTURES_DIR, 'personA_1.webp');
+      const personA2Path = path.join(FIXTURES_DIR, 'personA_2.webp');
+      const personB1Path = path.join(FIXTURES_DIR, 'personB_1.webp');
+
+      const [bufA1, bufA2, bufB1, twoFaceBuf] = await Promise.all([
+        fsPromises.readFile(personA1Path),
+        fsPromises.readFile(personA2Path),
+        fsPromises.readFile(personB1Path),
+        buildInMemoryTwoFaceWebp(personA1Path, personB1Path),
+      ]);
+
+      const enroll = await verifier.verifyEnrollment({
+        enrollmentWebp: bufA1,
+        erpPhotoPath: personA2Path,
+      });
+      expect(enroll.enrollmentEmbedding).not.toBeNull();
+
+      // 1) Same person -> PASS
+      const passSpot = await verifier.verifySpotCheck({
+        primaryWebp: bufA2,
+        enrollmentEmbedding: enroll.enrollmentEmbedding!,
+        erpPhotoPath: personA1Path,
+        livenessType: 'SILENT_KEYFRAME',
+      });
+      expect(passSpot.status).toBe('PASS');
+      expect(passSpot.serverFaceCount).toBe(1);
+      expect(passSpot.serverCosineEnroll!).toBeGreaterThanOrEqual(0.4);
+      expect(passSpot.reasons).toEqual([]);
+
+      // 2) Different person -> FAIL (enroll_cosine_low)
+      const diffSpot = await verifier.verifySpotCheck({
+        primaryWebp: bufB1,
+        enrollmentEmbedding: enroll.enrollmentEmbedding!,
+        erpPhotoPath: personA1Path,
+        livenessType: 'SILENT_KEYFRAME',
+      });
+      expect(diffSpot.status).toBe('FAIL');
+      expect(diffSpot.serverCosineEnroll!).toBeLessThan(0.4);
+      expect(diffSpot.reasons.some((r) => r.startsWith('enroll_cosine_low:'))).toBe(true);
+
+      // 3) 2-face image -> FAIL (invalid_face_count:2)
+      const multiSpot = await verifier.verifySpotCheck({
+        primaryWebp: twoFaceBuf,
+        enrollmentEmbedding: enroll.enrollmentEmbedding!,
+        erpPhotoPath: personA1Path,
+        livenessType: 'SILENT_KEYFRAME',
+      });
+      expect(multiSpot.status).toBe('FAIL');
+      expect(multiSpot.serverFaceCount).toBe(2);
+      expect(multiSpot.reasons).toContain('invalid_face_count:2');
+    });
+
+    it('handles SCREEN_LUMINANCE spot-check: missing tint frame and unchanged static photo', async () => {
+      const personA1Path = path.join(FIXTURES_DIR, 'personA_1.webp');
+      const primaryBuf = await fsPromises.readFile(personA1Path);
+      const primaryImg = await decodeImageToRgb(primaryBuf);
+      const faces = await verifier.detectFaces(primaryImg);
+      const enrollEmb = await verifier.extractEmbedding(primaryImg, faces[0]!.keypoints);
+
+      // Missing tintWebp -> FAIL with missing_tint_frame
+      const missingTint = await verifier.verifySpotCheck({
+        primaryWebp: primaryBuf,
+        enrollmentEmbedding: enrollEmb,
+        erpPhotoPath: personA1Path,
+        livenessType: 'SCREEN_LUMINANCE',
+      });
+      expect(missingTint.status).toBe('FAIL');
+      expect(missingTint.reasons).toContain('missing_tint_frame');
+
+      // Identical/unchanged tintWebp (static photo spoof) -> liveness_luminance_low_delta
+      const staticSpot = await verifier.verifySpotCheck({
+        primaryWebp: primaryBuf,
+        tintWebp: primaryBuf,
+        enrollmentEmbedding: enrollEmb,
+        erpPhotoPath: personA1Path,
+        livenessType: 'SCREEN_LUMINANCE',
+      });
+      expect(staticSpot.reasons).toContain('liveness_luminance_low_delta');
     });
 
     it('computes serverMeanLuma from actual pixels and detects luminance tint delta', async () => {

@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import * as ort from 'onnxruntime-node';
 import {
@@ -42,10 +43,13 @@ export interface ServerFaceVerifierOptions {
   requireWebpMagic?: boolean;
 }
 
+const SERVICE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_MODELS_DIR = path.resolve(SERVICE_DIR, '../../models');
 const YUNET_INPUT_SIZE = 640;
 const SFACE_INPUT_SIZE = 112;
 const SFACE_EMBEDDING_DIM = 128;
 const MAX_DECODE_INPUT_PIXELS = 4096 * 4096;
+const MIN_LIVENESS_FACE_LUMA_DELTA = 2.0;
 const YUNET_STRIDES = [8, 16, 32] as const;
 const DEFAULT_SCORE_THRESHOLD = 0.6;
 const DEFAULT_NMS_THRESHOLD = 0.3;
@@ -110,6 +114,16 @@ export function normalizeKeypointOrder(
   }
 
   return { points: [eye0, eye1, nose, mouth0, mouth1], swapped };
+}
+
+/**
+ * Returns true iff normalized keypoints satisfy strict Umeyama ordering
+ * (non-collinear eyes and mouth corners: eye0.x < eye1.x and mouth0.x < mouth1.x).
+ */
+export function hasValidKeypointGeometry(
+  points: readonly [Point2D, Point2D, Point2D, Point2D, Point2D],
+): boolean {
+  return points[0].x < points[1].x && points[3].x < points[4].x;
 }
 
 export function cosineSimilarity(a: ArrayLike<number>, b: ArrayLike<number>): number {
@@ -401,6 +415,9 @@ export function decodeYuNetOutputs(
         }
 
         const { points, swapped } = normalizeKeypointOrder(rawKps);
+        if (!hasValidKeypointGeometry(points)) {
+          continue; // Discard degenerate/collinear detections that cannot be Umeyama-aligned
+        }
         candidates.push({
           bbox: { x, y, width, height },
           score,
@@ -443,6 +460,9 @@ export function warpFaceToSfaceTensor(
   keypoints: readonly Point2D[],
 ): ort.Tensor {
   const { points } = normalizeKeypointOrder(keypoints);
+  if (!hasValidKeypointGeometry(points)) {
+    throw new Error('Degenerate facial keypoints: eye or mouth x-coordinates are equal');
+  }
   const forward = estimateUmeyama2D(points, CANONICAL_SFACE_5PTS);
   const inv = invertSimilarityTransform(forward);
 
@@ -515,12 +535,11 @@ export class OnnxServerFaceVerifier implements ServerFaceVerifier {
   private sfaceSessionPromise: Promise<ort.InferenceSession> | null = null;
 
   constructor(options: ServerFaceVerifierOptions = {}) {
-    const defaultModelsDir = path.resolve(process.cwd(), 'apps/api/models');
     this.yunetModelPath =
-      options.yunetModelPath ?? path.join(defaultModelsDir, 'face_detection_yunet_2023mar.onnx');
+      options.yunetModelPath ?? path.join(DEFAULT_MODELS_DIR, 'face_detection_yunet_2023mar.onnx');
     this.sfaceModelPath =
       options.sfaceModelPath ??
-      path.join(defaultModelsDir, 'face_recognition_sface_2021dec_int8.onnx');
+      path.join(DEFAULT_MODELS_DIR, 'face_recognition_sface_2021dec_int8.onnx');
 
     const envConcurrency = Number(process.env.MAX_CONCURRENT_ML_JOBS ?? 2);
     const maxConcurrent =
@@ -724,7 +743,7 @@ export class OnnxServerFaceVerifier implements ServerFaceVerifier {
           livenessDeltaFace = Math.abs(during.faceLuma - before.faceLuma);
           livenessDeltaBg = Math.abs(during.bgLuma - before.bgLuma);
 
-          if (!(livenessDeltaFace > livenessDeltaBg)) {
+          if (!(livenessDeltaFace >= MIN_LIVENESS_FACE_LUMA_DELTA && livenessDeltaFace > livenessDeltaBg)) {
             reasons.push('liveness_luminance_low_delta');
           }
         }
@@ -744,29 +763,6 @@ export class OnnxServerFaceVerifier implements ServerFaceVerifier {
 }
 
 export type { Point2D } from '@proctor/shared';
-
-export async function composeSideBySideWebp(
-  imgAPath: string,
-  imgBPath: string,
-  outPath: string,
-): Promise<void> {
-  const aBuf = await sharp(imgAPath).resize(320, 320, { fit: 'cover' }).toBuffer();
-  const bBuf = await sharp(imgBPath).resize(320, 320, { fit: 'cover' }).toBuffer();
-  await sharp({
-    create: {
-      width: 640,
-      height: 320,
-      channels: 3,
-      background: { r: 240, g: 240, b: 240 },
-    },
-  })
-    .composite([
-      { input: aBuf, left: 0, top: 0 },
-      { input: bBuf, left: 320, top: 0 },
-    ])
-    .webp({ quality: 80 })
-    .toFile(outPath);
-}
 
 export function createServerFaceVerifier(
   options?: ServerFaceVerifierOptions,
