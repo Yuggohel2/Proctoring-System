@@ -398,6 +398,17 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
       expect(expiredNonceRes.statusCode).toBe(403);
       expect(expiredNonceRes.json().error).toBe('INVALID_NONCE');
 
+      const nonceTamperRows = stack.sqlite
+        .prepare(
+          `SELECT event_type AS eventType, severity, raw_metrics_json AS rawMetricsJson
+           FROM violation_events
+           WHERE attempt_id = 'att-sec' AND event_type = 'worker_or_camera_tamper'`,
+        )
+        .all() as Array<{ eventType: string; severity: string; rawMetricsJson: string }>;
+      expect(nonceTamperRows).toHaveLength(1);
+      expect(nonceTamperRows[0]!.severity).toBe('HARD');
+      expect(JSON.parse(nonceTamperRows[0]!.rawMetricsJson).reason).toBe('invalid_nonce_replay');
+
       // Replaying old seq=1 with current nonce n3 -> 409 CONFLICT + HARD tamper logged
       const oldSeqRes = await stack.app.inject({
         method: 'POST',
@@ -405,6 +416,21 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
         payload: { seq: 1, challengeNonce: n3, events: [] },
       });
       expect(oldSeqRes.statusCode).toBe(409);
+
+      const allTamperRows = stack.sqlite
+        .prepare(
+          `SELECT event_type AS eventType, severity, raw_metrics_json AS rawMetricsJson
+           FROM violation_events
+           WHERE attempt_id = 'att-sec' AND event_type = 'worker_or_camera_tamper'`,
+        )
+        .all() as Array<{ eventType: string; severity: string; rawMetricsJson: string }>;
+      expect(allTamperRows).toHaveLength(2);
+      const reasons = allTamperRows.map(
+        (r) => (JSON.parse(r.rawMetricsJson) as { reason?: string }).reason,
+      );
+      expect(reasons).toContain('invalid_nonce_replay');
+      expect(reasons).toContain('heartbeat_seq_replay');
+      expect(allTamperRows.every((r) => r.severity === 'HARD')).toBe(true);
 
       const triage = stack.evaluateAttempt('att-sec');
       expect(triage.triageBucket).toBe('RED');

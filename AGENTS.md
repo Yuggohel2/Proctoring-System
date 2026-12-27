@@ -65,6 +65,7 @@ pnpm build
 pnpm test
 ```
 Plus your member-specific tests and assigned Security Test IDs from Section 3. GitHub Actions runs on `ubuntu-latest` (x86_64 with native Docker) and executes `pnpm setup:models` before tests. Report exact command outputs honestly — never claim a test passed if it was skipped or mocked.
+- **Lead-Only Approval & Merge Gate:** Every file in this repository is protected by `* @Yuggohel2` in `.github/CODEOWNERS`. Never close and reopen a PR to bypass `CHANGES_REQUESTED`, never treat bot approvals (`coderabbitai`) as sign-off, and wait for Yug to review, approve, and merge.
 
 ### Milestone Issue Lookup Table (Always Include `Closes #<number>` in PR Body)
 When opening a Pull Request, **ALWAYS** include `Closes #<issue-number>` from this table in the PR description so the live GitHub & Discord status board marks your step done and automatically unlocks downstream tasks on merge:
@@ -72,7 +73,7 @@ When opening a Pull Request, **ALWAYS** include `Closes #<issue-number>` from th
 | Member | M0 | M1 | M2 | M3 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Yug** | `#3` (Done) | `M1a` `#7` · `M1b` `#13` | `#14` | `#21` |
-| **Nisharg** | `#4` (Done) | `#8` · `Parity` `#12` | `#15` | `#19` |
+| **Nisharg** | `#4` (Done) | `#8` (Done) · `Parity` `#12` | `#15` (Done) | `#19` (Done) |
 | **Mitansh** | `#5` | `#9` | `#16` | — |
 | **Samiya** | `#6` | `#10` · `Parity` `#12` | `#17` | `#20` |
 | **Karan** | — | `#11` | `#18` | — |

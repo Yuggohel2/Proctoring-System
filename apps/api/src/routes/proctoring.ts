@@ -74,6 +74,15 @@ const MANDATORY_HARD_CLIENT_EVENTS = new Set([
   'blur_then_external_paste',
 ]);
 
+/** Client events that are strictly SOFT (never INFO and never solo HARD/RED per Section 6.2). */
+const ALWAYS_SOFT_CLIENT_EVENTS = new Set([
+  'head_away',
+  'audio_visual_speech',
+  'network_drop',
+  'multi_monitor_detected',
+  'virtual_camera_suspected',
+]);
+
 /** Scored non-HARD client events that must never be downgraded to INFO by a tampered browser. */
 const NON_INFO_CLIENT_EVENTS = new Set([
   'external_code_paste',
@@ -275,18 +284,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
   const lastHeartbeatSeq = opts.heartbeatSeqStore ?? new Map<string, number>();
 
   function getLastAcceptedHeartbeatSeq(attemptId: string): number {
-    const cached = lastHeartbeatSeq.get(attemptId);
-    if (cached !== undefined) return cached;
-
-    // Restart-safe fallback from SQLite so replays cannot slip past a server restart
-    const row = sqlite
-      .prepare(
-        `SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM violation_events WHERE attempt_id = ? AND source = 'CLIENT'`,
-      )
-      .get(attemptId) as { maxSeq: number } | undefined;
-    const recovered = row && row.maxSeq > 0 ? row.maxSeq : 0;
-    lastHeartbeatSeq.set(attemptId, recovered);
-    return recovered;
+    return lastHeartbeatSeq.get(attemptId) ?? 0;
   }
 
   // 1) POST /api/attempts/:id/enroll
@@ -622,6 +620,8 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
           let authoritativeSeverity: 'HARD' | 'SOFT' | 'INFO' = ev.severity;
           if (MANDATORY_HARD_CLIENT_EVENTS.has(ev.eventType)) {
             authoritativeSeverity = 'HARD';
+          } else if (ALWAYS_SOFT_CLIENT_EVENTS.has(ev.eventType)) {
+            authoritativeSeverity = 'SOFT';
           } else if (ev.eventType === 'face_missing') {
             cumulativeFaceMissingCount++;
             if (

@@ -73,6 +73,17 @@ const MANDATORY_HARD_EVENTS = new Set([
   'blur_then_external_paste',
 ]);
 
+/** Events that are strictly SOFT per Section 6.2 (never INFO and never solo HARD/RED). */
+const ALWAYS_SOFT_EVENTS = new Set([
+  'head_away',
+  'audio_visual_speech',
+  'network_drop',
+  'multi_monitor_detected',
+  'virtual_camera_suspected',
+  'erp_low_confidence_match',
+  'liveness_luminance_low_delta',
+]);
+
 /** Events that are at least SOFT and must NEVER be bypassed by a client-supplied INFO severity. */
 const NON_INFO_SCORED_EVENTS = new Set([
   'external_code_paste',
@@ -95,6 +106,9 @@ const NON_INFO_SCORED_EVENTS = new Set([
 function normalizeEffectiveSeverity(ev: ViolationRowLike): 'HARD' | 'SOFT' | 'INFO' {
   if (MANDATORY_HARD_EVENTS.has(ev.eventType)) {
     return 'HARD';
+  }
+  if (ALWAYS_SOFT_EVENTS.has(ev.eventType)) {
+    return 'SOFT';
   }
   if (ev.eventType === 'fullscreen_exit') {
     if (ev.severity === 'INFO' && ev.durationMs < SCORING_CONFIG_V1.accidentalEscReenterMs) {

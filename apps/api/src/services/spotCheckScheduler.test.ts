@@ -211,4 +211,119 @@ describe('SpotCheckScheduler (serverMeanLuma < 140 luminance gating & overdue ex
       sqlite.close();
     }
   });
+
+  it('recovers abandoned spot-check claims (>60s stale respondedAt) without penalizing as MISSED', () => {
+    const now = 1_750_000_000_000;
+    const { db, sqlite } = openDatabase(':memory:');
+    try {
+      db.insert(users)
+        .values([
+          {
+            id: 'prof-ab',
+            role: 'PROFESSOR',
+            enrollmentNo: 'P-AB',
+            name: 'Prof',
+            email: 'pab@test.edu',
+            passwordHash: 'h',
+            dobSource: 'ERP_VERIFIED',
+            isAdultVerified: true,
+            createdAt: now,
+          },
+          {
+            id: 'stu-ab',
+            role: 'STUDENT',
+            enrollmentNo: 'S-AB',
+            name: 'Stu',
+            email: 'sab@test.edu',
+            passwordHash: 'h',
+            dobSource: 'ERP_VERIFIED',
+            isAdultVerified: true,
+            createdAt: now,
+          },
+        ])
+        .run();
+      db.insert(sessions)
+        .values({
+          id: 'sess-ab',
+          userId: 'stu-ab',
+          tokenHash: 'tok-ab',
+          ipPrefix: '127.0.0',
+          userAgentHash: 'ua',
+          createdAt: now,
+          expiresAt: now + 3_600_000,
+        })
+        .run();
+      db.insert(courses)
+        .values({ id: 'c-ab', code: 'CS-AB', title: 'CS', professorId: 'prof-ab' })
+        .run();
+      db.insert(exams)
+        .values({
+          id: 'e-ab',
+          courseId: 'c-ab',
+          title: 'Midterm',
+          status: 'ACTIVE',
+          startsAt: now - 120_000,
+          endsAt: now + 3_600_000,
+          durationMin: 60,
+          createdAt: now - 120_000,
+        })
+        .run();
+      db.insert(attempts)
+        .values({
+          id: 'att-ab',
+          examId: 'e-ab',
+          studentId: 'stu-ab',
+          status: 'IN_PROGRESS',
+          activeSessionId: 'sess-ab',
+          questionOrderSeed: 'seed-ab',
+          consentAcceptedAt: now - 120_000,
+          consentVersion: 'v1',
+          consentIpHash: 'ip',
+          startedAt: now - 120_000,
+          endsAt: now + 3_600_000,
+        })
+        .run();
+
+      sqlite
+        .prepare(
+          `INSERT INTO spot_checks (id, attempt_id, nonce, liveness_type, expected_params_json, issued_at, deadline_at, responded_at, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'sc-abandoned',
+          'att-ab',
+          'abandoned-nonce-123',
+          'SILENT_KEYFRAME',
+          '{}',
+          now - 65_000,
+          now - 55_000,
+          now - 61_000,
+          'PENDING',
+        );
+
+      const scheduler = new SpotCheckScheduler({ db, randomFn: () => 0.2 });
+      const missedIds = scheduler.expireOverdueSpotChecks('att-ab', now);
+      expect(missedIds).toEqual([]);
+
+      const recovered = sqlite
+        .prepare(`SELECT status, responded_at AS respondedAt, deadline_at AS deadlineAt FROM spot_checks WHERE id = ?`)
+        .get('sc-abandoned') as { status: string; respondedAt: number | null; deadlineAt: number };
+      expect(recovered.status).toBe('PENDING');
+      expect(recovered.respondedAt).toBeNull();
+      expect(recovered.deadlineAt).toBeGreaterThan(now);
+
+      const reemitted = scheduler.maybeIssueSpotCheck({
+        attemptId: 'att-ab',
+        startedAt: now - 120_000,
+        endsAt: now + 3_600_000,
+        serverMeanLuma: 160,
+        nowMs: now,
+      });
+      expect(reemitted).toBeDefined();
+      expect(reemitted!.nonce).toBe('abandoned-nonce-123');
+      expect(reemitted!.deadlineMs).toBeGreaterThan(0);
+    } finally {
+      sqlite.close();
+    }
+  });
 });

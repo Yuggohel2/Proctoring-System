@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { eq } from 'drizzle-orm';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SCORING_CONFIG_V1 } from '@proctor/shared';
 import { openDatabase } from '../db/index.js';
 import { attempts, courses, exams, sessions, users, evidenceAssets } from '../db/schema.js';
@@ -364,6 +364,78 @@ describe('createEvidenceStorageService (AES-256-GCM + priority cap + DPDP purge)
 
       const verify = await storage.verifyEvidenceChecksum(saved.assetId);
       expect(verify.ok).toBe(false);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('does not delete a racing .enc file whose SQLite row commits during orphan cleanup', async () => {
+    const { db, sqlite, storage, tmpDir, now } = await setupStorageHarness();
+    try {
+      const orphanKey = '00000000-0000-4000-8000-000000000001';
+      const raceKey = 'ffffffff-ffff-4fff-bfff-ffffffffffff';
+      const raceAssetId = crypto.randomUUID();
+      const orphanPath = path.join(tmpDir, `${orphanKey}.enc`);
+      const racePath = path.join(tmpDir, `${raceKey}.enc`);
+
+      await fs.writeFile(orphanPath, Buffer.from('stale-orphan-bytes'));
+
+      // Encrypt VALID_WEBP using the exact same AES-256-GCM AAD format, but hold off
+      // inserting the SQLite row until orphan cleanup is already mid-loop unlinking orphanKey.
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(TEST_KEY_HEX, 'hex'), iv);
+      cipher.setAAD(Buffer.from(`att-1:${raceAssetId}:v1`, 'utf8'));
+      const ciphertext = Buffer.concat([cipher.update(VALID_WEBP), cipher.final()]);
+      const authTagHex = cipher.getAuthTag().toString('hex');
+      const sha256 = crypto.createHash('sha256').update(VALID_WEBP).digest('hex');
+      await fs.writeFile(racePath, ciphertext);
+
+      const realUnlink = fs.unlink.bind(fs);
+      let raceRowInserted = false;
+      const readdirSpy = vi
+        .spyOn(fs, 'readdir')
+        .mockResolvedValueOnce([`${orphanKey}.enc`, `${raceKey}.enc`] as unknown as Awaited<
+          ReturnType<typeof fs.readdir>
+        >);
+      const unlinkSpy = vi.spyOn(fs, 'unlink').mockImplementation(async (targetPath) => {
+        const res = await realUnlink(targetPath);
+        if (!raceRowInserted && String(targetPath) === orphanPath) {
+          raceRowInserted = true;
+          db.insert(evidenceAssets)
+            .values({
+              id: raceAssetId,
+              attemptId: 'att-1',
+              eventId: null,
+              kind: 'SPOT_CHECK',
+              priorityRank: 1,
+              reason: 'concurrent_commit_race',
+              storageKey: raceKey,
+              keyVersion: 'v1',
+              ivHex: iv.toString('hex'),
+              authTagHex,
+              sha256,
+              sizeBytes: VALID_WEBP.byteLength,
+              capturedAt: now,
+              expiresAt: now + SCORING_CONFIG_V1.evidenceRetentionMs,
+              purgedAt: null,
+            })
+            .run();
+        }
+        return res;
+      });
+
+      try {
+        await storage.purgeExpiredEvidence(now + 1_000);
+      } finally {
+        readdirSpy.mockRestore();
+        unlinkSpy.mockRestore();
+      }
+
+      // Stale orphan was removed, while concurrently-committed raceKey survived intact
+      await expect(fs.access(orphanPath)).rejects.toThrow();
+      expect(raceRowInserted).toBe(true);
+      const decrypted = await storage.readDecryptedEvidence(raceAssetId);
+      expect(decrypted.webpBuffer.equals(VALID_WEBP)).toBe(true);
     } finally {
       sqlite.close();
     }

@@ -388,11 +388,21 @@ export function createEvidenceStorageService(
             .map((r) => r.storageKey),
         );
 
+        const isLiveKeyStmt = sqlite.prepare(
+          `SELECT 1 FROM evidence_assets WHERE storage_key = ? AND purged_at IS NULL LIMIT 1`,
+        );
+
         for (const entry of entries) {
           if (!entry.endsWith('.enc')) continue;
           const key = entry.slice(0, -4);
           if (!UUID_REGEX.test(key)) continue;
           if (liveKeys.has(key) || activeWriteKeys.has(key)) continue;
+
+          // Synchronous re-check right before unlinking prevents TOCTOU deletion if a save
+          // committed its SQLite row while awaiting an earlier unlink in this loop.
+          if (activeWriteKeys.has(key) || isLiveKeyStmt.get(key) !== undefined) {
+            continue;
+          }
 
           const orphanPath = resolveSafeStoragePath(evidenceDir, key);
           try {

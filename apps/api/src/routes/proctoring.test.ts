@@ -523,6 +523,66 @@ describe.skipIf(!hasRealMlFixtures)(
         expect(pendingRow.status).toBe('PENDING');
         expect(pendingRow.respondedAt).toBeNull();
 
+        // Heartbeat seq vs event ev.seq independence + ALWAYS_SOFT_CLIENT_EVENTS enforcement:
+        // Run BEFORE tamper replay tests so evaluateAttempt('att-r') cleanly proves AMBER (not RED).
+        // Send heartbeat seq=2 carrying 3 client events (ev.seq=2,3,4) including spoofed HARD severity
+        // on context-only events (network_drop, multi_monitor_detected).
+        const hb2 = await app.inject({
+          method: 'POST',
+          url: '/api/attempts/att-r/heartbeat',
+          payload: {
+            seq: 2,
+            challengeNonce: n3,
+            events: [
+              {
+                seq: 2,
+                eventType: 'head_away',
+                severity: 'SOFT',
+                clientStartTs: fakeNow - 5_000,
+                clientEndTs: fakeNow,
+                durationMs: 5_000,
+                peakConfidence: 0.85,
+                rawMetrics: {},
+              },
+              {
+                seq: 3,
+                eventType: 'network_drop',
+                severity: 'HARD',
+                clientStartTs: fakeNow - 1_000,
+                clientEndTs: fakeNow,
+                durationMs: 1_000,
+                peakConfidence: 1,
+                rawMetrics: {},
+              },
+              {
+                seq: 4,
+                eventType: 'multi_monitor_detected',
+                severity: 'HARD',
+                clientStartTs: fakeNow - 1_000,
+                clientEndTs: fakeNow,
+                durationMs: 1_000,
+                peakConfidence: 1,
+                rawMetrics: {},
+              },
+            ],
+          },
+        });
+        expect(hb2.statusCode).toBe(200);
+        const n4 = hb2.json().nextChallengeNonce as string;
+        expect(heartbeatSeqStore.get('att-r')).toBe(2);
+
+        // Context-only events spoofed as HARD must be normalized to SOFT and never trigger RED
+        const storedAfterHb2 = db
+          .select()
+          .from(violationEvents)
+          .where(eq(violationEvents.attemptId, 'att-r'))
+          .all();
+        const ndRow = storedAfterHb2.find((r) => r.eventType === 'network_drop');
+        const mmRow = storedAfterHb2.find((r) => r.eventType === 'multi_monitor_detected');
+        expect(ndRow?.severity).toBe('SOFT');
+        expect(mmRow?.severity).toBe('SOFT');
+        expect(evaluateAttempt('att-r').triageBucket).toBe('AMBER');
+
         // Second replay of already-used prevNonce n1 must fail with 403 INVALID_NONCE
         const secondReplay = await app.inject({
           method: 'POST',
@@ -531,15 +591,16 @@ describe.skipIf(!hasRealMlFixtures)(
         });
         expect(secondReplay.statusCode).toBe(403);
 
-        // Duplicate seq=1 with currentNonce n3 must fail with 409 CONFLICT (client already got response)
+        // Duplicate seq=2 with currentNonce n4 must fail with 409 CONFLICT (client already got response)
         const dupWithCurrent = await app.inject({
           method: 'POST',
           url: '/api/attempts/att-r/heartbeat',
-          payload: { seq: 1, challengeNonce: n3, events: [] },
+          payload: { seq: 2, challengeNonce: n4, events: [] },
         });
         expect(dupWithCurrent.statusCode).toBe(409);
 
-        // Restart recovery test: fresh plugin with empty heartbeatSeqStore recovers prevSeq=1 from SQLite
+        // Restart recovery test: even though MAX(violation_events.seq) is 4 (> heartbeat seq 2),
+        // a fresh plugin with empty heartbeatSeqStore MUST NOT falsely reject heartbeat seq=3 as 409.
         const appRestarted = Fastify({ logger: false, bodyLimit: 256 * 1024 });
         const freshSeqStore = new Map<string, number>();
         await appRestarted.register(proctoringRoutes, {
@@ -557,23 +618,23 @@ describe.skipIf(!hasRealMlFixtures)(
           nowFn: () => fakeNow,
         });
         try {
-          // Recovered prevSeq=1 from SQLite must reject duplicate seq=1 with currentNonce n3
-          const replayAfterRestart = await appRestarted.inject({
-            method: 'POST',
-            url: '/api/attempts/att-r/heartbeat',
-            payload: { seq: 1, challengeNonce: n3, events: [] },
-          });
-          expect(replayAfterRestart.statusCode).toBe(409);
-          expect(freshSeqStore.get('att-r')).toBe(1);
-
-          // Next valid heartbeat seq=2 with currentNonce n3 succeeds and updates freshSeqStore to 2
           const hbAfterRestart = await appRestarted.inject({
             method: 'POST',
             url: '/api/attempts/att-r/heartbeat',
-            payload: { seq: 2, challengeNonce: n3, events: [] },
+            payload: { seq: 3, challengeNonce: n4, events: [] },
           });
           expect(hbAfterRestart.statusCode).toBe(200);
-          expect(freshSeqStore.get('att-r')).toBe(2);
+          expect(freshSeqStore.get('att-r')).toBe(3);
+
+          // No false worker_or_camera_tamper event should be logged for valid seq=3
+          const tampers = db
+            .select()
+            .from(violationEvents)
+            .where(eq(violationEvents.attemptId, 'att-r'))
+            .all()
+            .filter((r) => r.eventType === 'worker_or_camera_tamper');
+          const falseReplay = tampers.find((r) => r.rawMetricsJson.includes('"seq":3'));
+          expect(falseReplay).toBeUndefined();
         } finally {
           await appRestarted.close();
         }

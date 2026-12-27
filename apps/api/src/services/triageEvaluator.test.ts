@@ -388,4 +388,30 @@ describe('triageEvaluator (ruleVersion v1.0 — 16 edge cases)', () => {
       hProd.sqlite.close();
     }
   });
+
+  it('20. keeps context-only events (network_drop, multi_monitor_detected, virtual_camera_suspected) below HARD/RED', () => {
+    const hNet = createDbWithAttempt();
+    try {
+      hNet.addEvent({ eventType: 'network_drop', severity: 'HARD', durationMs: 1_000 });
+      expect(hNet.evaluate('att-1').triageBucket).toBe('GREEN');
+    } finally {
+      hNet.sqlite.close();
+    }
+
+    const hMon = createDbWithAttempt();
+    try {
+      hMon.addEvent({ eventType: 'multi_monitor_detected', severity: 'HARD', durationMs: 1_000 });
+      expect(hMon.evaluate('att-1').triageBucket).toBe('AMBER');
+    } finally {
+      hMon.sqlite.close();
+    }
+
+    const hCam = createDbWithAttempt();
+    try {
+      hCam.addEvent({ eventType: 'virtual_camera_suspected', severity: 'HARD', durationMs: 1_000 });
+      expect(hCam.evaluate('att-1').triageBucket).toBe('AMBER');
+    } finally {
+      hCam.sqlite.close();
+    }
+  });
 });

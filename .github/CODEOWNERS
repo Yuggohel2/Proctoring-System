@@ -1,4 +1,8 @@
-# Frozen contract files — require Tech Lead (Yug) approval on all PRs
+# ALL files in this repository require Tech Lead (Yug) approval before merge.
+# Neither automated bots (e.g. coderabbitai) nor other collaborators can satisfy CODEOWNERS.
+* @Yuggohel2
+
+# Frozen contract files — read-only for feature branches (Yug Lead PRs only)
 /packages/shared/ @Yuggohel2
 /apps/api/src/db/schema.ts @Yuggohel2
 /apps/api/src/contracts/ @Yuggohel2
@@ -7,3 +11,4 @@
 /scripts/setup-models.mjs @Yuggohel2
 /.github/ @Yuggohel2
 /AGENTS.md @Yuggohel2
+/part1_prototype_implementation_plan.md @Yuggohel2

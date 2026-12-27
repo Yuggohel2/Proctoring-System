@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, eq, isNull, lt } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, lt } from 'drizzle-orm';
 import {
   SCORING_CONFIG_V1,
   type LivenessType,
@@ -170,6 +170,8 @@ function cryptoRandom01(): number {
   return crypto.randomBytes(4).readUInt32BE(0) / 0x1_0000_0000;
 }
 
+export const STALE_SPOT_CHECK_CLAIM_MS = 60_000;
+
 /**
  * Schedules 2-3 randomized server spot-checks per exam attempt.
  * - Uses SCREEN_LUMINANCE (4s deadline + tintRgb) ONLY when serverMeanLuma < 140.
@@ -205,10 +207,57 @@ export class SpotCheckScheduler {
   }
 
   /**
+   * Recovers abandoned spot-check claims (e.g. process crashed after setting respondedAt
+   * but before writing the ONNX verdict) without penalizing the student as MISSED.
+   */
+  private recoverAbandonedClaims(attemptId: string, nowMs: number): void {
+    const staleBefore = nowMs - STALE_SPOT_CHECK_CLAIM_MS;
+    const abandoned = this.db
+      .select({
+        id: spotChecks.id,
+        livenessType: spotChecks.livenessType,
+        deadlineAt: spotChecks.deadlineAt,
+        respondedAt: spotChecks.respondedAt,
+      })
+      .from(spotChecks)
+      .where(
+        and(
+          eq(spotChecks.attemptId, attemptId),
+          eq(spotChecks.status, 'PENDING'),
+          isNotNull(spotChecks.respondedAt),
+          lt(spotChecks.respondedAt, staleBefore),
+        ),
+      )
+      .all();
+
+    for (const row of abandoned) {
+      if (row.respondedAt === null) continue;
+      const windowMs =
+        row.livenessType === 'SCREEN_LUMINANCE'
+          ? SCORING_CONFIG_V1.luminanceSpotCheckDeadlineMs
+          : SCORING_CONFIG_V1.spotCheckDeadlineMs;
+      const recoveredDeadline = Math.max(row.deadlineAt, nowMs + windowMs);
+      this.db
+        .update(spotChecks)
+        .set({ respondedAt: null, deadlineAt: recoveredDeadline })
+        .where(
+          and(
+            eq(spotChecks.id, row.id),
+            eq(spotChecks.status, 'PENDING'),
+            eq(spotChecks.respondedAt, row.respondedAt),
+          ),
+        )
+        .run();
+    }
+  }
+
+  /**
    * Marks overdue UNCLAIMED PENDING spot-checks (respondedAt IS NULL) as MISSED.
    * Excludes on-time responses already claimed by POST /spot-check while ONNX runs.
    */
   expireOverdueSpotChecks(attemptId: string, nowMs: number): string[] {
+    this.recoverAbandonedClaims(attemptId, nowMs);
+
     const overdue = this.db
       .select({ id: spotChecks.id })
       .from(spotChecks)
@@ -253,6 +302,8 @@ export class SpotCheckScheduler {
       this.schedules.delete(attemptId);
       return undefined;
     }
+
+    this.recoverAbandonedClaims(attemptId, nowMs);
 
     // If an unclaimed PENDING spot-check already exists and still has time left,
     // re-send its prompt with remaining deadline (WITHOUT extending original deadlineAt)
