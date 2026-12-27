@@ -9,11 +9,10 @@ import {
   type EvidenceStorageService,
   type HeartbeatNonceStore,
   type ServerFaceVerifier,
-  createDevMlAndTriageStubs,
 } from './contracts/mlAndTriage.js';
 import { type AppDatabase, type SqliteConnection, openDatabase } from './db/index.js';
 import { type AppEnv, loadEnv } from './env.js';
-import { registerSecurityPlugins } from './plugins/security.js';
+import { type SecurityHelpers, createSecurityHelpers, registerSecurityPlugins } from './plugins/security.js';
 import { adminRoutes } from './routes/admin.js';
 import { attemptCoreRoutes } from './routes/attemptCore.js';
 import { authRoutes } from './routes/auth.js';
@@ -21,22 +20,36 @@ import { codingRoutes } from './routes/coding.js';
 import { erpRoutes } from './routes/erp.js';
 import { proctoringRoutes } from './routes/proctoring.js';
 import { professorRoutes } from './routes/professor.js';
+import { startAutoSubmitSweeper } from './services/autoSubmitSweeper.js';
+import { createServerFaceVerifier } from './services/serverFaceVerifier.js';
+import { createHeartbeatNonceStore } from './services/spotCheckScheduler.js';
+import { createEvidenceStorageService } from './services/storage.js';
+import { createTriageEvaluator } from './services/triageEvaluator.js';
 
-export interface ServerDeps {
+export interface BuildServerOptions {
+  db?: AppDatabase;
+  sqlite?: SqliteConnection;
   env?: AppEnv;
-  codeRunner?: CodeExecutionAdapter;
-  appendAuditActionSync?: AppendAuditActionSync;
+  nowFn?: () => number;
   faceVerifier?: ServerFaceVerifier;
-  evaluateAttemptSync?: EvaluateAttemptSync;
   evidenceStorage?: EvidenceStorageService;
   nonceStore?: HeartbeatNonceStore;
+  heartbeatSeqStore?: Map<string, number>;
+  codeRunner?: CodeExecutionAdapter;
+  appendAuditActionSync?: AppendAuditActionSync;
+  evaluateAttemptSync?: EvaluateAttemptSync;
+  enableSweeper?: boolean;
 }
+
+export type ServerDeps = BuildServerOptions;
 
 export interface ServerContext {
   app: FastifyInstance;
   db: AppDatabase;
   sqlite: SqliteConnection;
   env: AppEnv;
+  security: SecurityHelpers;
+  heartbeatSeqStore: Map<string, number>;
   deps: {
     codeRunner: CodeExecutionAdapter;
     appendAuditActionSync: AppendAuditActionSync;
@@ -47,21 +60,40 @@ export interface ServerContext {
   };
 }
 
-export async function buildServer(overrides: ServerDeps = {}): Promise<ServerContext> {
+export async function buildServer(overrides: BuildServerOptions = {}): Promise<ServerContext> {
   const env = overrides.env ?? loadEnv();
-  const { db, sqlite } = openDatabase(env.SQLITE_DB_PATH);
+  const nowFn = overrides.nowFn ?? (() => Date.now());
+  const ownsSqlite = !overrides.db || !overrides.sqlite;
+  const opened = ownsSqlite ? openDatabase(env.SQLITE_DB_PATH) : null;
+  const db = overrides.db ?? opened!.db;
+  const sqlite = overrides.sqlite ?? opened!.sqlite;
 
-  const codingStubs = createDevCodingAndAuditStubs();
-  const mlStubs = createDevMlAndTriageStubs();
+  const codingStubs =
+    !overrides.codeRunner || !overrides.appendAuditActionSync
+      ? createDevCodingAndAuditStubs()
+      : null;
 
   const deps = {
-    codeRunner: overrides.codeRunner ?? codingStubs.codeRunner,
-    appendAuditActionSync: overrides.appendAuditActionSync ?? codingStubs.appendAuditActionSync,
-    faceVerifier: overrides.faceVerifier ?? mlStubs.faceVerifier,
-    evaluateAttemptSync: overrides.evaluateAttemptSync ?? mlStubs.evaluateAttemptSync,
-    evidenceStorage: overrides.evidenceStorage ?? mlStubs.evidenceStorage,
-    nonceStore: overrides.nonceStore ?? mlStubs.nonceStore,
+    codeRunner: overrides.codeRunner ?? codingStubs!.codeRunner,
+    appendAuditActionSync: overrides.appendAuditActionSync ?? codingStubs!.appendAuditActionSync,
+    faceVerifier:
+      overrides.faceVerifier ??
+      createServerFaceVerifier({ maxConcurrentJobs: env.MAX_CONCURRENT_ML_JOBS }),
+    evaluateAttemptSync: overrides.evaluateAttemptSync ?? createTriageEvaluator({ db }),
+    evidenceStorage:
+      overrides.evidenceStorage ??
+      createEvidenceStorageService({
+        db,
+        sqlite,
+        evidenceDir: env.EVIDENCE_DIR,
+        encKeyV1Hex: env.EVIDENCE_ENC_KEY_V1,
+        nowFn,
+      }),
+    nonceStore: overrides.nonceStore ?? createHeartbeatNonceStore(),
   };
+
+  const heartbeatSeqStore = overrides.heartbeatSeqStore ?? new Map<string, number>();
+  const security = createSecurityHelpers({ db, sqlite, env, nowFn });
 
   const app = Fastify({
     logger: env.NODE_ENV !== 'test',
@@ -74,20 +106,66 @@ export async function buildServer(overrides: ServerDeps = {}): Promise<ServerCon
   app.get('/api/health', async () => ({
     ok: true,
     service: 'proctoring-api',
-    timestamp: Date.now(),
+    timestamp: nowFn(),
   }));
 
-  await app.register(authRoutes);
-  await app.register(erpRoutes);
-  await app.register(attemptCoreRoutes);
-  await app.register(proctoringRoutes);
+  await app.register(authRoutes, { db, sqlite, env, security, nowFn });
+  await app.register(erpRoutes, { db, security });
+  await app.register(attemptCoreRoutes, {
+    db,
+    sqlite,
+    env,
+    security,
+    nonceStore: deps.nonceStore,
+    heartbeatSeqStore,
+    codeRunner: deps.codeRunner,
+    evaluateAttemptSync: deps.evaluateAttemptSync,
+    nowFn,
+  });
+  await app.register(proctoringRoutes, {
+    db,
+    sqlite,
+    env,
+    faceVerifier: deps.faceVerifier,
+    evidenceStorage: deps.evidenceStorage,
+    nonceStore: deps.nonceStore,
+    heartbeatSeqStore,
+    studentAttemptPreHandlers: [
+      security.requireCsrf,
+      security.requireAuth,
+      security.requireRole('STUDENT'),
+      security.requireAttemptOwnership,
+    ],
+    enrollPreHandlers: [
+      security.requireCsrf,
+      security.requireAuth,
+      security.requireRole('STUDENT'),
+      security.requireAttemptOwnership,
+      security.requireSebIfEnabled,
+    ],
+    nowFn,
+  });
   await app.register(codingRoutes);
   await app.register(professorRoutes);
   await app.register(adminRoutes);
 
+  const enableSweeper = overrides.enableSweeper ?? env.NODE_ENV !== 'test';
+  const sweeper = enableSweeper
+    ? startAutoSubmitSweeper(15_000, {
+        db,
+        sqlite,
+        codeRunner: deps.codeRunner,
+        evaluateAttemptSync: deps.evaluateAttemptSync,
+        nowFn,
+      })
+    : { stop() {} };
+
   app.addHook('onClose', async () => {
-    sqlite.close();
+    sweeper.stop();
+    if (ownsSqlite) {
+      sqlite.close();
+    }
   });
 
-  return { app, db, sqlite, env, deps };
+  return { app, db, sqlite, env, security, heartbeatSeqStore, deps };
 }
