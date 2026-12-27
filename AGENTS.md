@@ -30,13 +30,13 @@ For independent 5-city local development before M1 merges:
 
 ## 3. Write-Allowed Folders & Assigned Tests (Zero Overlap)
 
-Every member may also create co-located `*.test.ts` / `*.spec.ts` files inside their own write-allowed directories. Security tests are split into **4 separate files** to prevent merge conflicts.
+Every member may also create co-located `*.test.ts` / `*.spec.ts` files inside their own write-allowed directories. Security tests are split into **5 separate files** to prevent merge conflicts and keep Mitansh's 4 GB RAM machine Docker-free.
 
 | Member | Write-Allowed Paths | Assigned Test Suites & Security Tests |
 | :--- | :--- | :--- |
-| **Yug** (Backend Lead) | `packages/shared/**`, `apps/api/src/db/**`, `apps/api/src/server.ts`, `apps/api/src/plugins/security.ts`, `apps/api/src/routes/auth.ts`, `apps/api/src/routes/erp.ts`, `apps/api/src/routes/attemptCore.ts`, `apps/api/src/services/autoSubmitSweeper.ts`, `apps/api/src/contracts/**`, `apps/web/src/contracts/**`, `apps/web/src/lib/apiClient.ts`, `apps/web/src/App.tsx` (shells only), `scripts/setup-models.mjs`, `tests/security/yug.auth-core.spec.ts`, `tests/integration/**`, `.github/**` | Shared Euler/Umeyama/canonicalJson unit tests; **`yug.auth-core.spec.ts` (#1, #2, #10, #11, #15, #16)**; un-mocked `tests/integration/vertical-slice.spec.ts` |
-| **Nisharg** (Backend ML & DPDP) | `apps/api/src/services/serverFaceVerifier.ts`, `apps/api/src/services/storage.ts`, `apps/api/src/services/spotCheckScheduler.ts`, `apps/api/src/services/triageEvaluator.ts`, `apps/api/src/services/dpdpPurgeCron.ts`, `apps/api/src/routes/proctoring.ts`, `bench/verifySfaceParity.ts`, `tests/security/nisharg.ml-dpdp.spec.ts` | Phase 0 raw-frame cross-pipeline SFace parity (`bench/verifySfaceParity.ts`); `triageEvaluator` (15+ edge cases); **`nisharg.ml-dpdp.spec.ts` (#6, #7, #8, #9, #12, #18)** |
-| **Mitansh** (Backend Docker & Prof) | `apps/api/src/services/codeRunner/**`, `docker/py-grader/**`, `apps/api/src/services/auditChain.ts`, `apps/api/src/routes/coding.ts`, `apps/api/src/routes/professor.ts`, `apps/api/src/routes/admin.ts`, `docs/lti-integration-contract.md`, `tests/security/mitansh.docker-audit.spec.ts` | Docker isolation & multi-TLE partial-credit suite; Audit chain tamper suite; **`mitansh.docker-audit.spec.ts` (#3, #4, #5, #14, #17)** |
+| **Yug** (Backend Lead) | `packages/shared/**`, `apps/api/src/db/**`, `apps/api/src/server.ts`, `apps/api/src/plugins/security.ts`, `apps/api/src/routes/auth.ts`, `apps/api/src/routes/erp.ts`, `apps/api/src/routes/attemptCore.ts`, `apps/api/src/services/autoSubmitSweeper.ts`, `apps/api/src/contracts/**`, `apps/web/src/contracts/**`, `apps/web/src/lib/apiClient.ts`, `apps/web/src/App.tsx` (shells only), `scripts/setup-models.mjs`, `docker/py-grader/**` (M0 Spike C `#5` baseline only), `tests/security/yug.auth-core.spec.ts`, `tests/integration/**`, `.github/**` | Shared Euler/Umeyama/canonicalJson unit tests; M0 Spike C (`tests/integration/docker-spike.spec.ts`); **`yug.auth-core.spec.ts` (#1, #2, #3, #10, #11, #15, #16)**; un-mocked `tests/integration/vertical-slice.spec.ts` |
+| **Nisharg** (Backend ML, DPDP & Docker Runner) | `apps/api/src/services/serverFaceVerifier.ts`, `apps/api/src/services/storage.ts`, `apps/api/src/services/spotCheckScheduler.ts`, `apps/api/src/services/triageEvaluator.ts`, `apps/api/src/services/dpdpPurgeCron.ts`, `apps/api/src/routes/proctoring.ts`, `apps/api/src/services/codeRunner/**`, `docker/py-grader/**` (M1 refinements after `#5` merges), `bench/verifySfaceParity.ts`, `tests/security/nisharg.ml-dpdp.spec.ts`, `tests/security/nisharg.docker-isolation.spec.ts` | Phase 0 raw-frame cross-pipeline SFace parity (`bench/verifySfaceParity.ts`); `triageEvaluator` (15+ edge cases); Docker isolation & multi-TLE partial-credit suite; **`nisharg.ml-dpdp.spec.ts` (#6, #7, #8, #9, #12, #18)**; **`nisharg.docker-isolation.spec.ts` (#4, #5)** |
+| **Mitansh** (Backend Coding Route, Professor APIs & Audit — 4 GB RAM, No Docker) | `apps/api/src/services/auditChain.ts`, `apps/api/src/routes/coding.ts`, `apps/api/src/routes/professor.ts`, `apps/api/src/routes/admin.ts`, `docs/lti-integration-contract.md`, `tests/security/mitansh.docker-audit.spec.ts` | Audit chain tamper suite; pure-Node CSV/encryption tests; **`mitansh.docker-audit.spec.ts` (#14, #17)** |
 | **Samiya** (Frontend Edge AI) | `apps/web/src/workers/**`, `apps/web/src/proctoring/**`, `apps/web/src/pages/PreExamCheck.tsx`, `apps/web/src/pages/Benchmark.tsx`, `bench/runBenchmark.ts`, `bench/report.md` | Worker/dHash autocorrelation, priority ring eviction, aggregator, Monaco paste vs. Undo/Redo/Format unit tests; 15-min soak; 60-clip benchmark |
 | **Karan** (Frontend UI) | `apps/web/src/components/**`, `apps/web/src/pages/ErpStudentHome.tsx`, `apps/web/src/pages/ExamConsent.tsx`, `apps/web/src/pages/ExamWorkspace.tsx`, `apps/web/src/pages/StudentAppealView.tsx`, `apps/web/src/pages/Professor*.tsx`, `apps/web/src/styles/**`, `tests/security/karan.xss-ui.spec.ts` | Component + Playwright UI tests (`1280×650` DPI clipping check, DOMPurify XSS); **`karan.xss-ui.spec.ts` (#13)**; mock-mode UI E2E flow smoke test |
 
@@ -72,8 +72,8 @@ When opening a Pull Request, **ALWAYS** include `Closes #<issue-number>` from th
 
 | Member | M0 | M1 | M2 | M3 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Yug** | `#3` (Done) | `M1a` `#7` · `M1b` `#13` | `#14` | `#21` |
-| **Nisharg** | `#4` (Done) | `#8` (Done) · `Parity` `#12` | `#15` (Done) | `#19` (Done) |
-| **Mitansh** | `#5` | `#9` | `#16` | — |
+| **Yug** | `#3` (Done) · `Spike C` `#5` | `M1a` `#7` (Done) · `M1b` `#13` | `#14` | `#21` |
+| **Nisharg** | `#4` (Done) | `#8` (Done) · `Parity` `#12` · `Docker` `#24` | `#15` (Done) | `#19` (Done) |
+| **Mitansh** | — (4 GB safe) | `#9` (Ready, pure Node/SQLite) | `#16` (`#14, #17`) | — |
 | **Samiya** | `#6` | `#10` · `Parity` `#12` | `#17` | `#20` |
 | **Karan** | — | `#11` | `#18` | — |

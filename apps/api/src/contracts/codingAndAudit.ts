@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { ComparisonMode, Verdict } from '@proctor/shared';
 
 /**
- * FROZEN SEAM 1 (Yug <-> Mitansh).
+ * FROZEN SEAM 1 (Yug <-> Nisharg [DockerEphemeralRunner] & Mitansh [auditChain]).
  * Do NOT modify on feature branches without a Lead PR approved by Yug.
  */
 
@@ -83,7 +83,7 @@ export function createDevCodingAndAuditStubs(): {
         return sampleTests.map((t) => ({
           id: t.id,
           stdout: '',
-          stderr: '[dev-stub] DockerEphemeralRunner not wired yet (Mitansh M1).',
+          stderr: '[dev-stub] DockerEphemeralRunner not wired yet (Nisharg M1 #24).',
           verdict: 'ERR',
           runtimeMs: 0,
         }));
@@ -96,7 +96,7 @@ export function createDevCodingAndAuditStubs(): {
           weightedScore: 0,
           verdict: 'ERR',
           runtimeMs: 0,
-          stderrTruncated: '[dev-stub] DockerEphemeralRunner not wired yet (Mitansh M1).',
+          stderrTruncated: '[dev-stub] DockerEphemeralRunner not wired yet (Nisharg M1 #24).',
         };
       },
       async recoverStrandedGradingJobs() {
