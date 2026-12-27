@@ -42,7 +42,11 @@ jobs:
       - name: Build
         run: pnpm build
 
+      - name: Build Docker Python grader image
+        run: pnpm docker:build
+
       - name: Test
         run: pnpm test
         env:
           NODE_ENV: test
+          REQUIRE_DOCKER_TESTS: '1'

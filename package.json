@@ -16,7 +16,9 @@
     "test:integration": "vitest run tests/integration",
     "setup:models": "node scripts/setup-models.mjs",
     "check:no-mocks": "node scripts/check-no-mocks.mjs",
-    "seed": "pnpm --filter @proctor/api seed"
+    "seed": "pnpm --filter @proctor/api seed",
+    "docker:build": "docker build -t proctor-py-grader:1.0 docker/py-grader",
+    "test:docker:spike": "vitest run tests/integration/docker-spike.spec.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.50.0",

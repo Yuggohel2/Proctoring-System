@@ -20,7 +20,8 @@ const apiRequire = createRequire(new URL('../../apps/api/package.json', import.m
 const { hash } = apiRequire('@node-rs/argon2') as typeof Argon2Type;
 
 /**
- * Owned by Yug — Security Tests #1, #2, #10, #11, #15, #16.
+ * Owned by Yug — Security Tests #1, #2, #3, #10, #11, #15, #16.
+ * (#3 moved here from Mitansh so Mitansh stays 100% Docker-free on 4 GB RAM.)
  * NEVER mock better-sqlite3, onnxruntime-node, child_process, or docker here.
  */
 
@@ -180,7 +181,7 @@ async function consentAndStartAttempt(
   return { attemptId, questionOrderSeed };
 }
 
-describe('Security: Yug — Auth & Exam Core (#1, #2, #10, #11, #15, #16)', () => {
+describe('Security: Yug — Auth & Exam Core (#1, #2, #3, #10, #11, #15, #16)', () => {
   it('#1 BOLA/IDOR: Student A cannot read, sync, answer, submit, view result, or appeal Student B attempt (403)', async () => {
     const ctx = await createRealAuthTestStack();
     const sidA = await loginStudent(ctx, 'student1@college.edu');
@@ -1090,4 +1091,8 @@ describe('Security: Yug — Auth & Exam Core (#1, #2, #10, #11, #15, #16)', () =
     expect(lateBeacon.statusCode).toBe(409);
     expect(lateBeacon.json().error).toBe('INVALID_STATE_TRANSITION');
   });
+
+  it.todo(
+    '#3 Hidden-test leakage: GET /questions & real Docker /run-sample never expose hiddenTestsJson or expectedStdout',
+  );
 });
