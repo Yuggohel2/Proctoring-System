@@ -194,7 +194,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (app, opt
           .where(eq(sessions.id, req.authSession.id))
           .run();
       }
-      reply.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+      reply.clearCookie(SESSION_COOKIE_NAME, security.cookieOptions());
       return { ok: true };
     },
   );

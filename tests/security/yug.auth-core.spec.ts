@@ -842,4 +842,252 @@ describe('Security: Yug — Auth & Exam Core (#1, #2, #10, #11, #15, #16)', () =
     expect(sixthSameSession.statusCode).toBe(429);
     expect(sixthSameSession.json().error).toBe('RATE_LIMITED');
   });
+
+  it('post-exam re-login: student can read GET /result and submit POST /appeal with a new session after FINALIZED, while Student B gets 403', async () => {
+    const ctx = await createRealAuthTestStack();
+    const csrfHeaders = {
+      origin: ctx.env.ALLOWED_WEB_ORIGIN,
+      'x-requested-with': 'ProctoringClient',
+      'user-agent': 'VitestAgent/1.0',
+    };
+
+    const sidA1 = await loginStudent(ctx, 'student1@college.edu', 'Pass@12345', 'VitestAgent/1.0');
+    const consentRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/exams/exam-cs301-mid/attempts/consent',
+      cookies: { [SESSION_COOKIE_NAME]: sidA1 },
+      headers: csrfHeaders,
+      payload: { consentVersion: 'v1.0', accepted: true },
+    });
+    expect(consentRes.statusCode).toBe(201);
+    const attemptId = consentRes.json().attemptId as string;
+
+    const now = Date.now();
+    ctx.sqlite
+      .prepare(
+        `UPDATE attempts
+         SET status = 'FINALIZED', started_at = ?, ends_at = ?, submitted_at = ?, auto_score = 10, final_score = 10
+         WHERE id = ?`,
+      )
+      .run(now - 7_200_000, now - 3_600_000, now - 3_600_000, attemptId);
+
+    // Log out old session and re-authenticate with brand-new session sidA2
+    const logoutRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/auth/logout',
+      cookies: { [SESSION_COOKIE_NAME]: sidA1 },
+      headers: csrfHeaders,
+    });
+    expect(logoutRes.statusCode).toBe(200);
+
+    const sidA2 = await loginStudent(ctx, 'student1@college.edu', 'Pass@12345', 'VitestAgent/1.0');
+    const resView = await ctx.app.inject({
+      method: 'GET',
+      url: `/api/attempts/${attemptId}/result`,
+      cookies: { [SESSION_COOKIE_NAME]: sidA2 },
+      headers: { 'user-agent': 'VitestAgent/1.0' },
+    });
+    expect(resView.statusCode).toBe(200);
+    expect(resView.json().finalScore).toBe(10);
+
+    const appealRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/attempts/${attemptId}/appeal`,
+      cookies: { [SESSION_COOKIE_NAME]: sidA2 },
+      headers: csrfHeaders,
+      payload: { note: 'Please review my question 2 grading.' },
+    });
+    expect(appealRes.statusCode).toBe(200);
+    expect(appealRes.json().appealStatus).toBe('OPEN');
+    expect(appealRes.json().legalHold).toBe(true);
+
+    // Student B must still receive 403 on both /result and /appeal
+    const sidB = await loginStudent(ctx, 'student2@college.edu', 'Pass@12345', 'VitestAgent/1.0');
+    const bResult = await ctx.app.inject({
+      method: 'GET',
+      url: `/api/attempts/${attemptId}/result`,
+      cookies: { [SESSION_COOKIE_NAME]: sidB },
+      headers: { 'user-agent': 'VitestAgent/1.0' },
+    });
+    expect(bResult.statusCode).toBe(403);
+
+    const bAppeal = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/attempts/${attemptId}/appeal`,
+      cookies: { [SESSION_COOKIE_NAME]: sidB },
+      headers: csrfHeaders,
+      payload: { note: 'Unauthorized appeal attempt.' },
+    });
+    expect(bAppeal.statusCode).toBe(403);
+  });
+
+  it('grading crash recovery: rolls stranded GRADING attempt back to IN_PROGRESS on exception so retry succeeds', async () => {
+    let calls = 0;
+    const flakyRunner: CodeExecutionAdapter = {
+      async runSampleTests({ sampleTests }) {
+        return sampleTests.map((t) => ({
+          id: t.id,
+          stdout: t.expectedStdout,
+          stderr: '',
+          verdict: 'AC' as const,
+          runtimeMs: 5,
+        }));
+      },
+      async gradeHiddenTests({ maxMarks, hiddenTests }) {
+        calls++;
+        if (calls === 1) {
+          throw new Error('Simulated Docker grader crash');
+        }
+        return {
+          codingExecutionId: crypto.randomUUID(),
+          passedTests: hiddenTests.length,
+          totalTests: hiddenTests.length,
+          weightedScore: maxMarks,
+          verdict: 'AC' as const,
+          runtimeMs: 12,
+          stderrTruncated: '',
+        };
+      },
+      async recoverStrandedGradingJobs() {
+        return 0;
+      },
+    };
+
+    const ctx = await createRealAuthTestStack({ codeRunner: flakyRunner });
+    const csrfHeaders = {
+      origin: ctx.env.ALLOWED_WEB_ORIGIN,
+      'x-requested-with': 'ProctoringClient',
+      'user-agent': 'VitestAgent/1.0',
+    };
+
+    const sid = await loginStudent(ctx, 'student1@college.edu', 'Pass@12345', 'VitestAgent/1.0');
+    const consentRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/exams/exam-cs301-mid/attempts/consent',
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: csrfHeaders,
+      payload: { consentVersion: 'v1.0', accepted: true },
+    });
+    const attemptId = consentRes.json().attemptId as string;
+
+    const now = Date.now();
+    ctx.sqlite
+      .prepare(
+        `UPDATE attempts SET status = 'IN_PROGRESS', started_at = ?, ends_at = ? WHERE id = ?`,
+      )
+      .run(now, now + 3_600_000, attemptId);
+
+    const firstSubmit = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/attempts/${attemptId}/submit`,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: csrfHeaders,
+      payload: {
+        finalAnswers: [
+          {
+            questionId: 'q-code-1',
+            response: { sourceCode: 'a, b = map(int, input().split())\nprint(a + b)\n' },
+            clientRevision: 1,
+          },
+        ],
+      },
+    });
+    expect(firstSubmit.statusCode).toBe(500);
+
+    const afterCrash = ctx.sqlite
+      .prepare(`SELECT status, submitted_at AS submittedAt FROM attempts WHERE id = ?`)
+      .get(attemptId) as { status: string; submittedAt: number | null };
+    expect(afterCrash.status).toBe('IN_PROGRESS');
+    expect(afterCrash.submittedAt).toBeNull();
+
+    const retrySubmit = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/attempts/${attemptId}/submit`,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: csrfHeaders,
+      payload: {},
+    });
+    expect(retrySubmit.statusCode).toBe(200);
+    expect(retrySubmit.json().status).toBe('GRADED');
+    expect(retrySubmit.json().autoScore).toBe(10);
+    expect(calls).toBe(2);
+  });
+
+  it('POST /beacon-flush accepts text/plain JSON payloads within grace window and rejects expired grace window with 409', async () => {
+    let fakeNow = Date.now();
+    const ctx = await createRealAuthTestStack({ nowFn: () => fakeNow });
+    const csrfHeaders = {
+      origin: ctx.env.ALLOWED_WEB_ORIGIN,
+      'x-requested-with': 'ProctoringClient',
+      'user-agent': 'VitestAgent/1.0',
+    };
+
+    const sid = await loginStudent(ctx, 'student1@college.edu', 'Pass@12345', 'VitestAgent/1.0');
+    const consentRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/exams/exam-cs301-mid/attempts/consent',
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: csrfHeaders,
+      payload: { consentVersion: 'v1.0', accepted: true },
+    });
+    const attemptId = consentRes.json().attemptId as string;
+
+    const endsAt = fakeNow + 60_000;
+    ctx.sqlite
+      .prepare(
+        `UPDATE attempts SET status = 'IN_PROGRESS', started_at = ?, ends_at = ? WHERE id = ?`,
+      )
+      .run(fakeNow, endsAt, attemptId);
+
+    const syncRes = await ctx.app.inject({
+      method: 'GET',
+      url: `/api/attempts/${attemptId}/sync`,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: { 'user-agent': 'VitestAgent/1.0' },
+    });
+    const beaconToken = syncRes.json().beaconToken as string;
+
+    const textPlainPayload = JSON.stringify({
+      beaconToken,
+      answers: [
+        {
+          questionId: 'q-mcq-1',
+          response: { optionId: 'b' },
+          clientRevision: 1,
+        },
+      ],
+      events: [],
+    });
+
+    const okBeacon = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/attempts/${attemptId}/beacon-flush`,
+      headers: {
+        origin: ctx.env.ALLOWED_WEB_ORIGIN,
+        'content-type': 'text/plain;charset=UTF-8',
+      },
+      payload: textPlainPayload,
+    });
+    expect(okBeacon.statusCode).toBe(200);
+
+    const savedRow = ctx.sqlite
+      .prepare(`SELECT response_json AS responseJson FROM attempt_answers WHERE attempt_id = ? AND question_id = 'q-mcq-1'`)
+      .get(attemptId) as { responseJson: string } | undefined;
+    expect(savedRow).toBeDefined();
+    expect(JSON.parse(savedRow!.responseJson)).toEqual({ optionId: 'b' });
+
+    // Advance past endsAt + autoSubmitGraceMs + 1_000 -> 409 INVALID_STATE_TRANSITION
+    fakeNow = endsAt + SCORING_CONFIG_V1.autoSubmitGraceMs + 1_000;
+    const lateBeacon = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/attempts/${attemptId}/beacon-flush`,
+      headers: {
+        origin: ctx.env.ALLOWED_WEB_ORIGIN,
+        'content-type': 'text/plain',
+      },
+      payload: textPlainPayload,
+    });
+    expect(lateBeacon.statusCode).toBe(409);
+    expect(lateBeacon.json().error).toBe('INVALID_STATE_TRANSITION');
+  });
 });

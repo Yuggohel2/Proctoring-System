@@ -373,11 +373,13 @@ export function createSecurityHelpers(deps: {
       });
     }
 
+    const isActiveExamState =
+      attempt.status === 'CONSENTED' || attempt.status === 'IN_PROGRESS';
     if (
       !req.authUser ||
       !req.authSession ||
       attempt.studentId !== req.authUser.id ||
-      attempt.activeSessionId !== req.authSession.id
+      (isActiveExamState && attempt.activeSessionId !== req.authSession.id)
     ) {
       return reply.code(403).send({
         error: ERROR_CODES.FORBIDDEN,

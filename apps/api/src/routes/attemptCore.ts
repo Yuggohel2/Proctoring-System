@@ -305,94 +305,113 @@ export async function submitAndGradeAttempt(
     };
   }
 
-  const examQuestions = db
-    .select()
-    .from(questions)
-    .where(eq(questions.examId, examId))
-    .orderBy(asc(questions.orderIdx))
-    .all();
-
-  const savedAnswers = db
-    .select()
-    .from(attemptAnswers)
-    .where(eq(attemptAnswers.attemptId, attemptId))
-    .all();
-  const answerByQid = new Map(savedAnswers.map((a) => [a.questionId, a]));
-
-  const perAnswerScores: Array<{ answerId: string; score: number }> = [];
   let totalAutoScore = 0;
+  let triage: ReturnType<EvaluateAttemptSync>;
 
-  for (const q of examQuestions) {
-    const ans = answerByQid.get(q.id);
-    if (!ans) continue;
+  try {
+    const examQuestions = db
+      .select()
+      .from(questions)
+      .where(eq(questions.examId, examId))
+      .orderBy(asc(questions.orderIdx))
+      .all();
 
-    const response = safeJsonParse(ans.responseJson) as Record<string, unknown> | null;
-    let qScore = 0;
+    const savedAnswers = db
+      .select()
+      .from(attemptAnswers)
+      .where(eq(attemptAnswers.attemptId, attemptId))
+      .all();
+    const answerByQid = new Map(savedAnswers.map((a) => [a.questionId, a]));
 
-    if (q.type === 'MCQ') {
-      const key = safeJsonParse(q.answerKeyJson) as Record<string, unknown> | null;
-      if (
-        response &&
-        typeof response.optionId === 'string' &&
-        key &&
-        typeof key.optionId === 'string' &&
-        response.optionId === key.optionId
-      ) {
-        qScore = q.maxMarks;
+    const perAnswerScores: Array<{ answerId: string; score: number }> = [];
+
+    for (const q of examQuestions) {
+      const ans = answerByQid.get(q.id);
+      if (!ans) continue;
+
+      const response = safeJsonParse(ans.responseJson) as Record<string, unknown> | null;
+      let qScore = 0;
+
+      if (q.type === 'MCQ') {
+        const key = safeJsonParse(q.answerKeyJson) as Record<string, unknown> | null;
+        if (
+          response &&
+          typeof response.optionId === 'string' &&
+          key &&
+          typeof key.optionId === 'string' &&
+          response.optionId === key.optionId
+        ) {
+          qScore = q.maxMarks;
+        }
+      } else if (q.type === 'FILL_BLANK' || q.type === 'ONE_WORD') {
+        const key = safeJsonParse(q.answerKeyJson) as Record<string, unknown> | null;
+        if (
+          response &&
+          typeof response.text === 'string' &&
+          key &&
+          typeof key.text === 'string' &&
+          response.text.trim().toLowerCase() === key.text.trim().toLowerCase()
+        ) {
+          qScore = q.maxMarks;
+        }
+      } else if (q.type === 'CODING') {
+        const sourceCode =
+          response && typeof response.sourceCode === 'string' ? response.sourceCode : '';
+        const rawHidden = safeJsonParse(q.hiddenTestsJson);
+        const parsedHidden = z.array(TestCaseSchema).safeParse(rawHidden);
+        if (sourceCode.length > 0 && parsedHidden.success && parsedHidden.data.length > 0) {
+          const res = await codeRunner.gradeHiddenTests({
+            attemptId,
+            questionId: q.id,
+            sourceCode,
+            maxMarks: q.maxMarks,
+            hiddenTests: parsedHidden.data,
+          });
+          qScore = res.weightedScore;
+        }
       }
-    } else if (q.type === 'FILL_BLANK' || q.type === 'ONE_WORD') {
-      const key = safeJsonParse(q.answerKeyJson) as Record<string, unknown> | null;
-      if (
-        response &&
-        typeof response.text === 'string' &&
-        key &&
-        typeof key.text === 'string' &&
-        response.text.trim().toLowerCase() === key.text.trim().toLowerCase()
-      ) {
-        qScore = q.maxMarks;
-      }
-    } else if (q.type === 'CODING') {
-      const sourceCode = response && typeof response.sourceCode === 'string' ? response.sourceCode : '';
-      const rawHidden = safeJsonParse(q.hiddenTestsJson);
-      const parsedHidden = z.array(TestCaseSchema).safeParse(rawHidden);
-      if (sourceCode.length > 0 && parsedHidden.success && parsedHidden.data.length > 0) {
-        const res = await codeRunner.gradeHiddenTests({
-          attemptId,
-          questionId: q.id,
-          sourceCode,
-          maxMarks: q.maxMarks,
-          hiddenTests: parsedHidden.data,
-        });
-        qScore = res.weightedScore;
-      }
+
+      perAnswerScores.push({ answerId: ans.id, score: qScore });
+      totalAutoScore += qScore;
     }
 
-    perAnswerScores.push({ answerId: ans.id, score: qScore });
-    totalAutoScore += qScore;
-  }
+    triage = evaluateAttemptSync(attemptId);
 
-  const triage = evaluateAttemptSync(attemptId);
-
-  sqlite
-    .transaction(() => {
-      for (const item of perAnswerScores) {
-        db.update(attemptAnswers)
-          .set({ autoScore: item.score })
-          .where(eq(attemptAnswers.id, item.answerId))
+    sqlite
+      .transaction(() => {
+        for (const item of perAnswerScores) {
+          db.update(attemptAnswers)
+            .set({ autoScore: item.score })
+            .where(eq(attemptAnswers.id, item.answerId))
+            .run();
+        }
+        db.update(attempts)
+          .set({
+            status: 'GRADED',
+            autoScore: totalAutoScore,
+            triageBucket: triage.triageBucket,
+            riskSummaryJson: JSON.stringify(triage.riskSummary),
+            ruleVersion: triage.ruleVersion,
+          })
+          .where(eq(attempts.id, attemptId))
           .run();
-      }
-      db.update(attempts)
-        .set({
-          status: 'GRADED',
-          autoScore: totalAutoScore,
-          triageBucket: triage.triageBucket,
-          riskSummaryJson: JSON.stringify(triage.riskSummary),
-          ruleVersion: triage.ruleVersion,
-        })
-        .where(eq(attempts.id, attemptId))
-        .run();
-    })
-    .immediate();
+      })
+      .immediate();
+  } catch (err) {
+    // Roll back stranded GRADING status so retries or autoSubmitSweeper can recover.
+    sqlite
+      .transaction(() => {
+        sqlite
+          .prepare(
+            `UPDATE attempts
+             SET status = 'IN_PROGRESS', submitted_at = NULL
+             WHERE id = ? AND status = 'GRADING'`,
+          )
+          .run(attemptId);
+      })
+      .immediate();
+    throw err;
+  }
 
   return {
     ok: true,
@@ -844,7 +863,19 @@ export const attemptCoreRoutes: FastifyPluginAsync<AttemptCoreRoutesOptions> = a
         });
       }
 
-      const parsed = BeaconFlushRequestSchema.safeParse(req.body);
+      let rawBody: unknown = req.body;
+      if (typeof rawBody === 'string') {
+        try {
+          rawBody = JSON.parse(rawBody);
+        } catch {
+          return reply.code(400).send({
+            error: ERROR_CODES.VALIDATION_ERROR,
+            message: 'Invalid JSON payload in beacon-flush',
+          });
+        }
+      }
+
+      const parsed = BeaconFlushRequestSchema.safeParse(rawBody);
       if (!parsed.success) {
         return reply.code(400).send({
           error: ERROR_CODES.VALIDATION_ERROR,
@@ -872,6 +903,13 @@ export const attemptCoreRoutes: FastifyPluginAsync<AttemptCoreRoutesOptions> = a
       }
 
       const now = nowFn();
+      if (now > (attempt.endsAt ?? 0) + SCORING_CONFIG_V1.autoSubmitGraceMs) {
+        return reply.code(409).send({
+          error: ERROR_CODES.INVALID_STATE_TRANSITION,
+          message: 'Beacon flush grace window expired',
+        });
+      }
+
       const minTs = attempt.startedAt ?? attempt.consentAcceptedAt;
       const maxTs = now + 5_000;
 

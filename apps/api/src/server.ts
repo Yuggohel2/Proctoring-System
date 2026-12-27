@@ -21,6 +21,7 @@ import { erpRoutes } from './routes/erp.js';
 import { proctoringRoutes } from './routes/proctoring.js';
 import { professorRoutes } from './routes/professor.js';
 import { startAutoSubmitSweeper } from './services/autoSubmitSweeper.js';
+import { createDpdpPurgeCron } from './services/dpdpPurgeCron.js';
 import { createServerFaceVerifier } from './services/serverFaceVerifier.js';
 import { createHeartbeatNonceStore } from './services/spotCheckScheduler.js';
 import { createEvidenceStorageService } from './services/storage.js';
@@ -159,9 +160,14 @@ export async function buildServer(overrides: BuildServerOptions = {}): Promise<S
         nowFn,
       })
     : { stop() {} };
+  const dpdpCron = enableSweeper
+    ? createDpdpPurgeCron({ evidenceStorage: deps.evidenceStorage, nowFn })
+    : null;
+  dpdpCron?.start();
 
   app.addHook('onClose', async () => {
     sweeper.stop();
+    dpdpCron?.stop();
     if (ownsSqlite) {
       sqlite.close();
     }
