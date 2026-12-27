@@ -4,7 +4,10 @@ import { openDatabase } from '../db/index.js';
 import { attempts, courses, exams, sessions, users, violationEvents } from '../db/schema.js';
 import { createTriageEvaluator } from './triageEvaluator.js';
 
-function createDbWithAttempt(accommodations: Record<string, boolean> = {}) {
+function createDbWithAttempt(
+  accommodations: Record<string, boolean> = {},
+  examPolicy: Record<string, unknown> = {},
+) {
   const { db, sqlite } = openDatabase(':memory:');
   const now = Date.now();
 
@@ -60,6 +63,7 @@ function createDbWithAttempt(accommodations: Record<string, boolean> = {}) {
       startsAt: now - 1000,
       endsAt: now + 3600_000,
       durationMin: 60,
+      policyJson: JSON.stringify(examPolicy),
       createdAt: now,
     })
     .run();
@@ -360,6 +364,28 @@ describe('triageEvaluator (ruleVersion v1.0 — 16 edge cases)', () => {
       expect(serialized.eventTypeCounts['constructor']).toBe(1);
     } finally {
       sqlite.close();
+    }
+  });
+
+  it('19. suppresses multi_monitor_detected to GREEN when exam policy has ignoreExternalDisplayForDemo: true', () => {
+    const hDemo = createDbWithAttempt({}, { ignoreExternalDisplayForDemo: true });
+    try {
+      hDemo.addEvent({ eventType: 'multi_monitor_detected', severity: 'SOFT' });
+      const res = hDemo.evaluate('att-1');
+      expect(res.triageBucket).toBe('GREEN');
+      expect(res.riskSummary.exemptedCount).toBe(1);
+    } finally {
+      hDemo.sqlite.close();
+    }
+
+    const hProd = createDbWithAttempt({}, { ignoreExternalDisplayForDemo: false });
+    try {
+      hProd.addEvent({ eventType: 'multi_monitor_detected', severity: 'SOFT' });
+      const res = hProd.evaluate('att-1');
+      expect(res.triageBucket).toBe('AMBER');
+      expect(res.riskSummary.exemptedCount).toBe(0);
+    } finally {
+      hProd.sqlite.close();
     }
   });
 });

@@ -568,6 +568,31 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
       expect(purgeRes!.purgedAssets).toBe(0);
       const stillReadable = await stack.evidenceStorage.readDecryptedEvidence(savedAssetId);
       expect(stillReadable.webpBuffer.equals(MINIMAL_VALID_WEBP)).toBe(true);
+
+      // 6) Corrupt fake-header RIFF....WEBP buffer on /enroll returns 400 INVALID_IMAGE (never 500)
+      const erpStubPath = path.join(stack.tmpDir, 'erp-stub.webp');
+      await fsPromises.writeFile(erpStubPath, MINIMAL_VALID_WEBP);
+      const enrollStack = await createRealTestStack({
+        attemptStatus: 'CONSENTED',
+        erpPhotoPath: erpStubPath,
+      });
+      try {
+        const corruptWebp = Buffer.from('RIFF\x00\x00\x00\x00WEBPcorrupt', 'binary');
+        const rCorrupt = await enrollStack.app.inject({
+          method: 'POST',
+          url: '/api/attempts/att-sec/enroll',
+          payload: {
+            frameWebpBase64: corruptWebp.toString('base64'),
+            baselineMetrics: { baseYaw: 0, basePitch: 0, noiseFloorDb: -50 },
+            enrolledDeviceId: 'cam-corrupt',
+          },
+        });
+        expect(rCorrupt.statusCode).toBe(400);
+        expect(rCorrupt.json().error).toBe('INVALID_IMAGE');
+      } finally {
+        await enrollStack.app.close();
+        enrollStack.sqlite.close();
+      }
     } finally {
       await stack.app.close();
       stack.sqlite.close();

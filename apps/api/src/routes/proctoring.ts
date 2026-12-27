@@ -35,6 +35,8 @@ export interface ProctoringRoutesOptions {
   nonceStore?: HeartbeatNonceStore;
   spotCheckScheduler?: SpotCheckScheduler;
   cohortRing?: CohortCorrelationRing;
+  /** Shared per-attempt last accepted heartbeat seq map (shared with GET /sync in server.ts). */
+  heartbeatSeqStore?: Map<string, number>;
   /** Optional auth + ownership + SEB preHandlers injected by Yug's server.ts in M1. */
   studentAttemptPreHandlers?: preHandlerHookHandler[];
   enrollPreHandlers?: preHandlerHookHandler[];
@@ -86,6 +88,18 @@ const NON_INFO_CLIENT_EVENTS = new Set([
 
 function hasPathTraversal(value: string): boolean {
   return PATH_TRAVERSAL_PATTERN.test(value) || value.includes('\0');
+}
+
+function isClientImageDecodeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  // Never mask missing server-side ERP photo files (ENOENT) as a client 400 image error
+  if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+    return false;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /input buffer|corrupt|invalid.*(?:image|webp)|vips|webp|unsupported image|premature|RIFF\.\.\.\.WEBP|image size|pixel limit/i.test(
+    msg,
+  );
 }
 
 function decodeAndValidateWebp(
@@ -257,11 +271,22 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
   const enrollPreHandlers = opts.enrollPreHandlers;
 
   const enrollRetries = new Map<string, number>();
-  // Tracks strictly monotonic heartbeat sequence numbers (separate from per-event seqs)
-  const lastHeartbeatSeq = new Map<string, number>();
+  // Shared with GET /sync via opts.heartbeatSeqStore so F5 reloads resume at exact lastAcceptedSeq
+  const lastHeartbeatSeq = opts.heartbeatSeqStore ?? new Map<string, number>();
 
   function getLastAcceptedHeartbeatSeq(attemptId: string): number {
-    return lastHeartbeatSeq.get(attemptId) ?? 0;
+    const cached = lastHeartbeatSeq.get(attemptId);
+    if (cached !== undefined) return cached;
+
+    // Restart-safe fallback from SQLite so replays cannot slip past a server restart
+    const row = sqlite
+      .prepare(
+        `SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM violation_events WHERE attempt_id = ? AND source = 'CLIENT'`,
+      )
+      .get(attemptId) as { maxSeq: number } | undefined;
+    const recovered = row && row.maxSeq > 0 ? row.maxSeq : 0;
+    lastHeartbeatSeq.set(attemptId, recovered);
+    return recovered;
   }
 
   // 1) POST /api/attempts/:id/enroll
@@ -318,10 +343,21 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
         });
       }
 
-      const verifyRes = await faceVerifier.verifyEnrollment({
-        enrollmentWebp: decoded.buffer,
-        erpPhotoPath: student.erpPhotoPath,
-      });
+      let verifyRes: Awaited<ReturnType<ServerFaceVerifier['verifyEnrollment']>>;
+      try {
+        verifyRes = await faceVerifier.verifyEnrollment({
+          enrollmentWebp: decoded.buffer,
+          erpPhotoPath: student.erpPhotoPath,
+        });
+      } catch (err) {
+        if (isClientImageDecodeError(err)) {
+          return reply.code(400).send({
+            error: ERROR_CODES.INVALID_IMAGE,
+            message: err instanceof Error ? err.message : 'Corrupt or unreadable WebP image',
+          });
+        }
+        throw err;
+      }
 
       if (verifyRes.band === 'INVALID_FACE_COUNT' || !verifyRes.enrollmentEmbedding) {
         return reply.code(400).send({
@@ -442,6 +478,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
       }
 
       const challengeNonce = nonceStore.issueNonce(attemptId);
+      lastHeartbeatSeq.set(attemptId, 0);
       enrollRetries.delete(attemptId);
       spotCheckScheduler.initScheduleForAttempt(attemptId, startedAt, endsAt);
 
@@ -491,9 +528,9 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
       const now = nowFn();
       const { seq, challengeNonce, events } = parsed.data;
 
-      // 1) Validate monotonic heartbeat seq
+      // 1) Validate monotonic heartbeat seq (with 1-packet Wi-Fi loss retry for seq === prevSeq + prevNonce)
       const prevSeq = getLastAcceptedHeartbeatSeq(attemptId);
-      if (seq <= prevSeq) {
+      if (seq < prevSeq) {
         insertServerViolationAtomic(db, sqlite, {
           attemptId,
           eventType: 'worker_or_camera_tamper',
@@ -507,7 +544,24 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
         });
       }
 
-      // 2) Validate rolling 2-nonce challenge
+      // If seq === prevSeq and client already holds currentNonce, they definitely received the
+      // prior response so reusing prevSeq is a replay (not a lost-packet retry with prevNonce).
+      const currentNonce = nonceStore.getCurrentNonce(attemptId);
+      if (prevSeq > 0 && seq === prevSeq && currentNonce !== null && challengeNonce === currentNonce) {
+        insertServerViolationAtomic(db, sqlite, {
+          attemptId,
+          eventType: 'worker_or_camera_tamper',
+          severity: 'HARD',
+          nowMs: now,
+          rawMetrics: { reason: 'heartbeat_seq_replay', seq, prevSeq },
+        });
+        return reply.code(409).send({
+          error: ERROR_CODES.CONFLICT,
+          message: `Duplicate heartbeat seq ${seq} with current nonce`,
+        });
+      }
+
+      // 2) Validate rolling 2-nonce challenge (allows 1-packet-loss fallback when seq === prevSeq with prevNonce)
       const nonceResult = nonceStore.validateAndRotateNonce(attemptId, challengeNonce);
       if (!nonceResult.valid || !nonceResult.nextNonce) {
         insertServerViolationAtomic(db, sqlite, {
@@ -533,22 +587,31 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
       let issuedSpotCheck: ReturnType<SpotCheckScheduler['maybeIssueSpotCheck']>;
       const commitHeartbeat = sqlite.transaction(() => {
         const existingRows = db
-          .select({ id: violationEvents.id, eventType: violationEvents.eventType })
+          .select({
+            id: violationEvents.id,
+            seq: violationEvents.seq,
+            eventType: violationEvents.eventType,
+          })
           .from(violationEvents)
           .where(eq(violationEvents.attemptId, attemptId))
           .all();
 
+        const existingSeqs = new Set(existingRows.map((r) => r.seq));
         const existingCount = existingRows.length;
         let cumulativeFaceMissingCount = existingRows.filter(
           (r) => r.eventType === 'face_missing',
         ).length;
 
         const remainingQuota = Math.max(0, SCORING_CONFIG_V1.maxEventsPerAttempt - existingCount);
-        const acceptedEvents = events
-          .filter((ev) => !SERVER_ONLY_EVENT_TYPES.has(ev.eventType))
-          .slice(0, remainingQuota);
+        let insertedInBatch = 0;
 
-        for (const ev of acceptedEvents) {
+        for (const ev of events) {
+          if (insertedInBatch >= remainingQuota) break;
+          if (SERVER_ONLY_EVENT_TYPES.has(ev.eventType)) continue;
+          // Skip already-committed or duplicate ev.seq BEFORE counting face_missing / recording cohort
+          if (existingSeqs.has(ev.seq)) continue;
+          existingSeqs.add(ev.seq);
+
           const clampedStart = Math.max(minTs, Math.min(maxTs, ev.clientStartTs));
           const clampedEnd = Math.max(clampedStart, Math.min(maxTs, ev.clientEndTs));
           // Strict duration clamp: cannot exceed clamped [start, end] span (prevents duration spoofing)
@@ -610,6 +673,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
             })
             .onConflictDoNothing()
             .run();
+          insertedInBatch++;
         }
 
         const missedIds = spotCheckScheduler.expireOverdueSpotChecks(attemptId, now);
@@ -797,6 +861,12 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
               .run(pendingCheck.id, now);
           })
           .immediate();
+        if (isClientImageDecodeError(err)) {
+          return reply.code(400).send({
+            error: ERROR_CODES.INVALID_IMAGE,
+            message: err instanceof Error ? err.message : 'Corrupt or unreadable WebP image',
+          });
+        }
         throw err;
       }
 

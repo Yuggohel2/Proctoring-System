@@ -7,10 +7,14 @@ import {
 } from '@proctor/shared';
 import type { EvaluateAttemptSync } from '../contracts/mlAndTriage.js';
 import type { AppDatabase } from '../db/index.js';
-import { attempts, violationEvents } from '../db/schema.js';
+import { attempts, exams, violationEvents } from '../db/schema.js';
 
 export interface TriageEvaluatorDeps {
   db: AppDatabase;
+}
+
+export interface TriageEvalOptions {
+  ignoreExternalDisplayForDemo?: boolean;
 }
 
 export interface ViolationRowLike {
@@ -137,6 +141,16 @@ function isExemptedByAccommodation(
   return false;
 }
 
+function parseIgnoreExternalDisplay(policyJson: string | null | undefined): boolean {
+  if (!policyJson) return false;
+  try {
+    const parsed = JSON.parse(policyJson) as { ignoreExternalDisplayForDemo?: unknown };
+    return parsed?.ignoreExternalDisplayForDemo === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Pure deterministic triage classifier (`SCORING_CONFIG_V1`, `ruleVersion: "v1.0"`).
  * Implements Section 6.2 of part1_prototype_implementation_plan.md.
@@ -144,6 +158,7 @@ function isExemptedByAccommodation(
 export function evaluateEvents(
   events: readonly ViolationRowLike[],
   accommodations: AccommodationFlags,
+  options?: TriageEvalOptions,
 ): TriageEvaluationResult {
   let hardCount = 0;
   let softCount = 0;
@@ -170,6 +185,13 @@ export function evaluateEvents(
   for (const ev of events) {
     if (ev.isCorrelatedArtifact) {
       dampenedCount++;
+      continue;
+    }
+    if (
+      options?.ignoreExternalDisplayForDemo === true &&
+      ev.eventType === 'multi_monitor_detected'
+    ) {
+      exemptedCount++;
       continue;
     }
     if (isExemptedByAccommodation(ev, accommodations)) {
@@ -316,7 +338,10 @@ export function createTriageEvaluator(deps: TriageEvaluatorDeps): EvaluateAttemp
 
   return (attemptId: string) => {
     const attempt = db
-      .select({ accommodationJson: attempts.accommodationJson })
+      .select({
+        examId: attempts.examId,
+        accommodationJson: attempts.accommodationJson,
+      })
       .from(attempts)
       .where(eq(attempts.id, attemptId))
       .get();
@@ -325,7 +350,14 @@ export function createTriageEvaluator(deps: TriageEvaluatorDeps): EvaluateAttemp
       throw new Error(`Attempt not found for triage evaluation: ${attemptId}`);
     }
 
+    const exam = db
+      .select({ policyJson: exams.policyJson })
+      .from(exams)
+      .where(eq(exams.id, attempt.examId))
+      .get();
+
     const accommodations = parseAccommodations(attempt.accommodationJson);
+    const ignoreExternalDisplayForDemo = parseIgnoreExternalDisplay(exam?.policyJson);
     const rows = db
       .select({
         eventType: violationEvents.eventType,
@@ -337,6 +369,6 @@ export function createTriageEvaluator(deps: TriageEvaluatorDeps): EvaluateAttemp
       .where(eq(violationEvents.attemptId, attemptId))
       .all();
 
-    return evaluateEvents(rows, accommodations);
+    return evaluateEvents(rows, accommodations, { ignoreExternalDisplayForDemo });
   };
 }
