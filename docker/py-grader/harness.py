@@ -70,10 +70,11 @@ def _force_remove(_func: Any, path: str, _exc: BaseException) -> None:
             os.chmod(parent, 0o700)
         except OSError:
             pass
-    try:
-        os.chmod(path, 0o700 if os.path.isdir(path) else 0o600)
-    except OSError:
-        pass
+    if not os.path.islink(path):
+        try:
+            os.chmod(path, 0o700 if os.path.isdir(path) else 0o600)
+        except OSError:
+            pass
     try:
         if os.path.isdir(path) and not os.path.islink(path):
             os.rmdir(path)
@@ -99,6 +100,44 @@ def _reap_zombies() -> None:
                 break
         except (ChildProcessError, OSError):
             break
+
+
+def _rmtree_safe(target: str) -> None:
+    """Remove a directory tree even if student code sabotaged permissions (e.g. chmod 000/500)."""
+    if not os.path.exists(target):
+        return
+    if not os.path.islink(target):
+        try:
+            os.chmod(target, 0o700)
+        except OSError:
+            pass
+    shutil.rmtree(target, onexc=_force_remove)
+    if os.path.exists(target):
+        shutil.rmtree(target, onexc=_force_remove)
+
+
+def _clean_stray_tmp_entries() -> None:
+    """Remove any leftover files/dirs in /tmp outside /tmp/solution.py between test cases."""
+    try:
+        entries = os.listdir("/tmp")
+    except OSError:
+        return
+    for name in entries:
+        if name == "solution.py":
+            continue
+        full_path = os.path.join("/tmp", name)
+        try:
+            if os.path.isdir(full_path) and not os.path.islink(full_path):
+                _rmtree_safe(full_path)
+            else:
+                if not os.path.islink(full_path):
+                    try:
+                        os.chmod(full_path, 0o600)
+                    except OSError:
+                        pass
+                os.unlink(full_path)
+        except OSError:
+            pass
 
 
 def _write_solution(source_code: str) -> None:
@@ -127,7 +166,7 @@ def _run_one(idx: int, tc: dict[str, Any]) -> dict[str, Any]:
     # Numeric directory index prevents path traversal via malicious tc["id"].
     run_dir = f"/tmp/run_{idx}"
     if os.path.exists(run_dir):
-        shutil.rmtree(run_dir, onexc=_force_remove)
+        _rmtree_safe(run_dir)
     os.makedirs(run_dir, mode=0o700, exist_ok=True)
 
     stdout_buf = bytearray()
@@ -198,7 +237,8 @@ def _run_one(idx: int, tc: dict[str, Any]) -> dict[str, Any]:
                     except Exception:
                         pass
         _reap_zombies()
-        shutil.rmtree(run_dir, onexc=_force_remove)
+        _rmtree_safe(run_dir)
+        _clean_stray_tmp_entries()
 
     runtime_ms = int(round((time.monotonic() - start) * 1000))
     return {
