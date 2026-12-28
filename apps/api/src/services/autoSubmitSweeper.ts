@@ -12,6 +12,7 @@ export interface AutoSubmitSweeperDeps {
   codeRunner: CodeExecutionAdapter;
   evaluateAttemptSync: EvaluateAttemptSync;
   nowFn?: () => number;
+  onError?: (err: unknown, context?: { attemptId?: string }) => void;
 }
 
 export async function sweepExpiredAttemptsOnce(deps: AutoSubmitSweeperDeps): Promise<number> {
@@ -35,8 +36,9 @@ export async function sweepExpiredAttemptsOnce(deps: AutoSubmitSweeperDeps): Pro
     try {
       const res = await submitAndGradeAttempt(deps, { attemptId: row.id });
       if (res.ok) submittedCount++;
-    } catch {
+    } catch (err) {
       // Isolate per-attempt errors so one failure does not stall other expired attempts
+      deps.onError?.(err, { attemptId: row.id });
     }
   }
   return submittedCount;
@@ -59,7 +61,9 @@ export function startAutoSubmitSweeper(
     if (running) return;
     running = true;
     void sweepExpiredAttemptsOnce(deps)
-      .catch(() => {})
+      .catch((err) => {
+        deps.onError?.(err);
+      })
       .finally(() => {
         running = false;
       });

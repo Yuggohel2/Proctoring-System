@@ -176,12 +176,21 @@ export const PublicQuestionSchema = z.object({
 export type PublicQuestion = z.infer<typeof PublicQuestionSchema>;
 
 // 9-10: Answers & Sync
+const utf8Encoder = new TextEncoder();
+
+const SourceCodeSchema = z
+  .string()
+  .max(SCORING_CONFIG_V1.maxSourceCodeBytes)
+  .refine((val) => utf8Encoder.encode(val).byteLength <= SCORING_CONFIG_V1.maxSourceCodeBytes, {
+    message: `sourceCode exceeds ${SCORING_CONFIG_V1.maxSourceCodeBytes} UTF-8 bytes`,
+  });
+
 export const AnswerUpsertSchema = z.object({
   questionId: z.string().min(1),
   response: z.union([
     z.object({ optionId: z.string() }),
     z.object({ text: z.string().max(4_096) }),
-    z.object({ sourceCode: z.string().max(SCORING_CONFIG_V1.maxSourceCodeBytes) }),
+    z.object({ sourceCode: SourceCodeSchema }),
   ]),
   clientRevision: z.number().int().nonnegative(),
 });
@@ -205,7 +214,7 @@ export type SyncResponse = z.infer<typeof SyncResponseSchema>;
 // 11: Run Sample (DockerEphemeralRunner)
 export const RunSampleRequestSchema = z.object({
   questionId: z.string().min(1),
-  sourceCode: z.string().max(SCORING_CONFIG_V1.maxSourceCodeBytes),
+  sourceCode: SourceCodeSchema,
 });
 export type RunSampleRequest = z.infer<typeof RunSampleRequestSchema>;
 

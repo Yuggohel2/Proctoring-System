@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AnswerUpsertSchema,
   AttemptStatusSchema,
   CANONICAL_SFACE_5PTS,
+  RunSampleRequestSchema,
   SCORING_CONFIG_V1,
   applySimilarityTransform,
   canonicalJson,
@@ -121,5 +123,52 @@ describe('canonicalJson & WebP validation', () => {
       'FINALIZED',
     ]);
     expect(SCORING_CONFIG_V1.maxWebpBytes).toBe(51_200);
+  });
+});
+
+describe('SourceCodeSchema UTF-8 byte cap (Fix #9)', () => {
+  const maxBytes = SCORING_CONFIG_V1.maxSourceCodeBytes;
+  const twoByteExact = 'é'.repeat(maxBytes / 2); // 65_536 UTF-8 bytes, length 32_768
+  const twoByteOver = 'é'.repeat(maxBytes / 2 + 1); // 65_538 UTF-8 bytes, length 32_769 (<= maxBytes)
+  const fourByteExact = '😀'.repeat(maxBytes / 4); // 65_536 UTF-8 bytes, length 32_768
+  const fourByteOver = '😀'.repeat(maxBytes / 4 + 1); // 65_540 UTF-8 bytes, length 32_770 (<= maxBytes)
+
+  it('rejects multi-byte UTF-8 sourceCode > maxSourceCodeBytes even when JS .length <= maxSourceCodeBytes and accepts exact maxSourceCodeBytes', () => {
+    expect(twoByteOver.length).toBeLessThanOrEqual(maxBytes);
+    expect(fourByteOver.length).toBeLessThanOrEqual(maxBytes);
+
+    for (const badCode of [twoByteOver, fourByteOver]) {
+      expect(
+        AnswerUpsertSchema.safeParse({
+          questionId: 'q-code-1',
+          response: { sourceCode: badCode },
+          clientRevision: 1,
+        }).success,
+      ).toBe(false);
+
+      expect(
+        RunSampleRequestSchema.safeParse({
+          questionId: 'q-code-1',
+          sourceCode: badCode,
+        }).success,
+      ).toBe(false);
+    }
+
+    for (const exactCode of [twoByteExact, fourByteExact]) {
+      expect(
+        AnswerUpsertSchema.safeParse({
+          questionId: 'q-code-1',
+          response: { sourceCode: exactCode },
+          clientRevision: 1,
+        }).success,
+      ).toBe(true);
+
+      expect(
+        RunSampleRequestSchema.safeParse({
+          questionId: 'q-code-1',
+          sourceCode: exactCode,
+        }).success,
+      ).toBe(true);
+    }
   });
 });

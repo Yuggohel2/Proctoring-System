@@ -80,7 +80,7 @@ export async function buildServer(overrides: BuildServerOptions = {}): Promise<S
     faceVerifier:
       overrides.faceVerifier ??
       createServerFaceVerifier({ maxConcurrentJobs: env.MAX_CONCURRENT_ML_JOBS }),
-    evaluateAttemptSync: overrides.evaluateAttemptSync ?? createTriageEvaluator({ db }),
+    evaluateAttemptSync: overrides.evaluateAttemptSync ?? createTriageEvaluator({ db, nowFn }),
     evidenceStorage:
       overrides.evidenceStorage ??
       createEvidenceStorageService({
@@ -90,7 +90,9 @@ export async function buildServer(overrides: BuildServerOptions = {}): Promise<S
         encKeyV1Hex: env.EVIDENCE_ENC_KEY_V1,
         nowFn,
       }),
-    nonceStore: overrides.nonceStore ?? createHeartbeatNonceStore(),
+    nonceStore:
+      overrides.nonceStore ??
+      createHeartbeatNonceStore({ hmacSecret: env.BEACON_HMAC_SECRET, nowFn }),
   };
 
   const heartbeatSeqStore = overrides.heartbeatSeqStore ?? new Map<string, number>();
@@ -158,10 +160,16 @@ export async function buildServer(overrides: BuildServerOptions = {}): Promise<S
         codeRunner: deps.codeRunner,
         evaluateAttemptSync: deps.evaluateAttemptSync,
         nowFn,
+        onError: (err, ctx) =>
+          app.log.error({ err, attemptId: ctx?.attemptId }, 'Auto-submit sweeper error'),
       })
     : { stop() {} };
   const dpdpCron = enableSweeper
-    ? createDpdpPurgeCron({ evidenceStorage: deps.evidenceStorage, nowFn })
+    ? createDpdpPurgeCron({
+        evidenceStorage: deps.evidenceStorage,
+        nowFn,
+        onError: (err) => app.log.error({ err }, 'DPDP purge cron error'),
+      })
     : null;
   dpdpCron?.start();
 
