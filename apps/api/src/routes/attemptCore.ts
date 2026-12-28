@@ -18,7 +18,7 @@ import {
   type AttemptStatus,
   type TriageBucket,
 } from '@proctor/shared';
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, eq, gt, isNull, lt } from 'drizzle-orm';
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import type { CodeExecutionAdapter } from '../contracts/codingAndAudit.js';
@@ -30,6 +30,8 @@ import {
   enrollments,
   exams,
   questions,
+  sessions,
+  spotChecks,
   violationEvents,
 } from '../db/schema.js';
 import type { AppEnv } from '../env.js';
@@ -245,6 +247,21 @@ export async function submitAndGradeAttempt(
         return;
       }
 
+      if (
+        finalAnswers &&
+        finalAnswers.length > 0 &&
+        attempt.endsAt !== null &&
+        now > attempt.endsAt + SCORING_CONFIG_V1.autoSubmitGraceMs
+      ) {
+        earlyOutcome = {
+          ok: false,
+          statusCode: 409,
+          error: ERROR_CODES.INVALID_STATE_TRANSITION,
+          message: 'Submission grace window expired for finalAnswers',
+        };
+        return;
+      }
+
       if (finalAnswers && finalAnswers.length > 0) {
         const examQuestionRows = db
           .select({ id: questions.id })
@@ -286,6 +303,58 @@ export async function submitAndGradeAttempt(
           triageBucket: current.triageBucket,
         };
         return;
+      }
+
+      const overdueSpotChecks = db
+        .select({ id: spotChecks.id })
+        .from(spotChecks)
+        .where(
+          and(
+            eq(spotChecks.attemptId, attemptId),
+            eq(spotChecks.status, 'PENDING'),
+            isNull(spotChecks.respondedAt),
+            lt(spotChecks.deadlineAt, now),
+          ),
+        )
+        .all();
+
+      if (overdueSpotChecks.length > 0) {
+        const minRow = sqlite
+          .prepare(`SELECT seq FROM violation_events WHERE attempt_id = ? ORDER BY seq ASC LIMIT 1`)
+          .get(attemptId) as { seq: number } | undefined;
+        let nextSeq = minRow && minRow.seq < 0 ? minRow.seq - 1 : -1;
+
+        const markMissedStmt = sqlite.prepare(
+          `UPDATE spot_checks
+           SET status = 'MISSED'
+           WHERE id = ? AND status = 'PENDING' AND responded_at IS NULL`,
+        );
+
+        for (const row of overdueSpotChecks) {
+          const missRes = markMissedStmt.run(row.id);
+          if (missRes.changes === 1) {
+            db.insert(violationEvents)
+              .values({
+                id: crypto.randomUUID(),
+                attemptId,
+                seq: nextSeq--,
+                source: 'SERVER',
+                eventType: 'server_spot_check_fail',
+                severity: 'HARD',
+                clientStartTs: now,
+                clientEndTs: now,
+                serverReceivedAt: now,
+                durationMs: 0,
+                peakConfidence: 1,
+                rawMetricsJson: JSON.stringify({
+                  reason: 'spot_check_missed_on_submit',
+                  spotCheckId: row.id,
+                }),
+                isCorrelatedArtifact: false,
+              })
+              .run();
+          }
+        }
       }
 
       wonCas = true;
@@ -742,7 +811,17 @@ export const attemptCoreRoutes: FastifyPluginAsync<AttemptCoreRoutesOptions> = a
 
       const challengeNonce = nonceStore.getCurrentNonce(attempt.id) ?? nonceStore.issueNonce(attempt.id);
       const beaconToken = security.computeBeaconToken(attempt.id, attempt.activeSessionId);
-      const lastAcceptedSeq = heartbeatSeqStore.get(attempt.id) ?? 0;
+      let lastAcceptedSeq = heartbeatSeqStore.get(attempt.id);
+      if (lastAcceptedSeq === undefined) {
+        const row = sqlite
+          .prepare(
+            `SELECT COALESCE(MAX(seq), 0) AS maxSeq
+             FROM violation_events
+             WHERE attempt_id = ? AND source = 'CLIENT'`,
+          )
+          .get(attempt.id) as { maxSeq: number } | undefined;
+        lastAcceptedSeq = Math.max(0, row?.maxSeq ?? 0);
+      }
 
       const embParsed = EnrollmentEmbeddingSchema.safeParse(
         safeJsonParse(attempt.enrollmentEmbeddingJson),
@@ -903,6 +982,24 @@ export const attemptCoreRoutes: FastifyPluginAsync<AttemptCoreRoutesOptions> = a
       }
 
       const now = nowFn();
+      const activeSession = db
+        .select({ id: sessions.id })
+        .from(sessions)
+        .where(
+          and(
+            eq(sessions.id, attempt.activeSessionId),
+            isNull(sessions.revokedAt),
+            gt(sessions.expiresAt, now),
+          ),
+        )
+        .get();
+      if (!activeSession) {
+        return reply.code(401).send({
+          error: ERROR_CODES.UNAUTHORIZED,
+          message: 'Active session is revoked or expired',
+        });
+      }
+
       if (now > (attempt.endsAt ?? 0) + SCORING_CONFIG_V1.autoSubmitGraceMs) {
         return reply.code(409).send({
           error: ERROR_CODES.INVALID_STATE_TRANSITION,

@@ -12,9 +12,16 @@ import type {
 } from '../../apps/api/src/contracts/codingAndAudit.js';
 import { openDatabase } from '../../apps/api/src/db/index.js';
 import { seedDatabase } from '../../apps/api/src/db/seedHelper.js';
-import { loadEnv } from '../../apps/api/src/env.js';
+import {
+  DEV_BEACON_HMAC_SECRET,
+  DEV_EVIDENCE_ENC_KEY_V1,
+  DEV_SESSION_SECRET,
+  loadEnv,
+} from '../../apps/api/src/env.js';
 import { SESSION_COOKIE_NAME } from '../../apps/api/src/plugins/security.js';
 import { buildServer, type ServerContext } from '../../apps/api/src/server.js';
+import { sweepExpiredAttemptsOnce } from '../../apps/api/src/services/autoSubmitSweeper.js';
+import { createTriageEvaluator } from '../../apps/api/src/services/triageEvaluator.js';
 
 const apiRequire = createRequire(new URL('../../apps/api/package.json', import.meta.url));
 const { hash } = apiRequire('@node-rs/argon2') as typeof Argon2Type;
@@ -1095,4 +1102,568 @@ describe('Security: Yug — Auth & Exam Core (#1, #2, #3, #10, #11, #15, #16)', 
   it.todo(
     '#3 Hidden-test leakage: GET /questions & real Docker /run-sample never expose hiddenTestsJson or expectedStdout',
   );
+
+  it('Fix #1: loadEnv throws in production when any secret is missing or equals its dev default and succeeds when all 3 are non-default', () => {
+    const validProd = {
+      NODE_ENV: 'production',
+      EVIDENCE_ENC_KEY_V1: 'f'.repeat(64),
+      SESSION_SECRET: 'prod-session-secret-non-default-32-chars',
+      BEACON_HMAC_SECRET: 'prod-beacon-secret-non-default-32-chars',
+    };
+
+    const ok = loadEnv(validProd);
+    expect(ok.NODE_ENV).toBe('production');
+    expect(ok.EVIDENCE_ENC_KEY_V1).toBe('f'.repeat(64));
+
+    const badCases: Array<Partial<Record<string, string | undefined>>> = [
+      { ...validProd, EVIDENCE_ENC_KEY_V1: undefined },
+      { ...validProd, EVIDENCE_ENC_KEY_V1: DEV_EVIDENCE_ENC_KEY_V1 },
+      { ...validProd, EVIDENCE_ENC_KEY_V1: DEV_EVIDENCE_ENC_KEY_V1.toUpperCase() },
+      { ...validProd, SESSION_SECRET: undefined },
+      { ...validProd, SESSION_SECRET: DEV_SESSION_SECRET },
+      { ...validProd, BEACON_HMAC_SECRET: undefined },
+      { ...validProd, BEACON_HMAC_SECRET: DEV_BEACON_HMAC_SECRET },
+    ];
+
+    for (const bad of badCases) {
+      expect(() => loadEnv(bad)).toThrow(/non-default secrets/);
+    }
+  });
+
+  it('Fix #2: POST /submit rejects non-empty finalAnswers past grace window (409) while empty POST /submit still grades saved answers (200)', async () => {
+    let fakeNow = 1_760_000_000_000;
+    const ctx = await createRealAuthTestStack({ nowFn: () => fakeNow });
+    const csrfHeaders = {
+      origin: ctx.env.ALLOWED_WEB_ORIGIN,
+      'x-requested-with': 'ProctoringClient',
+      'user-agent': 'VitestAgent/1.0',
+    };
+
+    const sid = await loginStudent(ctx, 'student1@college.edu');
+    const consentRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/exams/exam-cs301-mid/attempts/consent',
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: csrfHeaders,
+      payload: { consentVersion: 'v1.0', accepted: true },
+    });
+    expect(consentRes.statusCode).toBe(201);
+    const attemptId = consentRes.json().attemptId as string;
+
+    const endsAt = fakeNow + 60_000;
+    ctx.sqlite
+      .prepare(
+        `UPDATE attempts SET status = 'IN_PROGRESS', started_at = ?, ends_at = ? WHERE id = ?`,
+      )
+      .run(fakeNow, endsAt, attemptId);
+
+    // Save a correct MCQ answer (seedHelper sets q-mcq-1 answerKey optionId: 'b', maxMarks: 2)
+    const putRes = await ctx.app.inject({
+      method: 'PUT',
+      url: `/api/attempts/${attemptId}/answers`,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: csrfHeaders,
+      payload: {
+        questionId: 'q-mcq-1',
+        response: { optionId: 'b' },
+        clientRevision: 1,
+      },
+    });
+    expect(putRes.statusCode).toBe(200);
+
+    // Advance past endsAt + autoSubmitGraceMs
+    fakeNow = endsAt + SCORING_CONFIG_V1.autoSubmitGraceMs + 1_000;
+
+    // Non-empty finalAnswers past grace window -> 409 INVALID_STATE_TRANSITION
+    const lateFinalAnswersRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/attempts/${attemptId}/submit`,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: csrfHeaders,
+      payload: {
+        finalAnswers: [
+          {
+            questionId: 'q-mcq-1',
+            response: { optionId: 'a' },
+            clientRevision: 2,
+          },
+        ],
+      },
+    });
+    expect(lateFinalAnswersRes.statusCode).toBe(409);
+    expect(lateFinalAnswersRes.json().error).toBe('INVALID_STATE_TRANSITION');
+
+    // Empty POST /submit (no finalAnswers) past grace window -> 200 and grades saved answers
+    const emptySubmitRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/attempts/${attemptId}/submit`,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: csrfHeaders,
+      payload: {},
+    });
+    expect(emptySubmitRes.statusCode).toBe(200);
+    expect(emptySubmitRes.json().status).toBe('GRADED');
+    expect(emptySubmitRes.json().autoScore).toBe(2);
+  });
+
+  it('Fix #3a & #3b: requireCsrf rejects missing Origin (403 CSRF_FAILED) and requireSebIfEnabled normalizes uppercase hex (200)', async () => {
+    const ctx = await createRealAuthTestStack();
+    const sebConfigKeyHash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const now = Date.now();
+
+    ctx.sqlite
+      .prepare(
+        `INSERT INTO exams (id, course_id, title, status, starts_at, ends_at, duration_min, access_code_hash, require_seb, seb_config_key_hash, policy_json, created_at)
+         VALUES (?, ?, ?, 'ACTIVE', ?, ?, 60, NULL, 1, ?, '{}', ?)`,
+      )
+      .run(
+        'exam-cs301-seb-upper',
+        'course-cs301',
+        'SEB Uppercase Hex Exam',
+        now - 60_000,
+        now + 3_600_000,
+        sebConfigKeyHash,
+        now,
+      );
+
+    // #3a: Protected mutation omitting Origin (even with X-Requested-With: ProctoringClient) -> 403 CSRF_FAILED
+    const noOriginLogin = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: {
+        'x-requested-with': 'ProctoringClient',
+        'user-agent': 'VitestAgent/1.0',
+      },
+      payload: { email: 'student1@college.edu', password: 'Pass@12345' },
+    });
+    expect(noOriginLogin.statusCode).toBe(403);
+    expect(noOriginLogin.json().error).toBe('CSRF_FAILED');
+
+    const sid = await loginStudent(ctx, 'student1@college.edu');
+    const noOriginConsent = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/exams/exam-cs301-mid/attempts/consent',
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: {
+        'x-requested-with': 'ProctoringClient',
+        'user-agent': 'VitestAgent/1.0',
+      },
+      payload: { consentVersion: 'v1.0', accepted: true },
+    });
+    expect(noOriginConsent.statusCode).toBe(403);
+    expect(noOriginConsent.json().error).toBe('CSRF_FAILED');
+
+    // #3b: Uppercase hex on X-SafeExamBrowser-ConfigKeyHash -> normalized and accepted (201/200)
+    const host = 'localhost:5173';
+    const consentPath = '/api/exams/exam-cs301-seb-upper/attempts/consent';
+    const upperConsentHash = crypto
+      .createHash('sha256')
+      .update(`http://${host}${consentPath}${sebConfigKeyHash}`)
+      .digest('hex')
+      .toUpperCase();
+
+    const consentRes = await ctx.app.inject({
+      method: 'POST',
+      url: consentPath,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: {
+        host,
+        origin: ctx.env.ALLOWED_WEB_ORIGIN,
+        'x-requested-with': 'ProctoringClient',
+        'x-safeexambrowser-configkeyhash': upperConsentHash,
+        'user-agent': 'VitestAgent/1.0',
+      },
+      payload: { consentVersion: 'v1.0', accepted: true },
+    });
+    expect(consentRes.statusCode).toBe(201);
+    const attemptId = consentRes.json().attemptId as string;
+
+    ctx.sqlite
+      .prepare(
+        `UPDATE attempts SET status = 'IN_PROGRESS', started_at = ?, ends_at = ? WHERE id = ?`,
+      )
+      .run(now, now + 3_600_000, attemptId);
+
+    const questionsPath = `/api/attempts/${attemptId}/questions`;
+    const upperQuestionsHash = crypto
+      .createHash('sha256')
+      .update(`http://${host}${questionsPath}${sebConfigKeyHash}`)
+      .digest('hex')
+      .toUpperCase();
+
+    const qRes = await ctx.app.inject({
+      method: 'GET',
+      url: questionsPath,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: {
+        host,
+        'x-safeexambrowser-configkeyhash': upperQuestionsHash,
+        'user-agent': 'VitestAgent/1.0',
+      },
+    });
+    expect(qRes.statusCode).toBe(200);
+  });
+
+  it('Fix #4: sweepExpiredAttemptsOnce invokes onError with { attemptId } on failure and buildServer() wires enableSweeper cleanly', async () => {
+    let fakeNow = 1_760_000_000_000;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proctor-sec-yug-sweep-'));
+    tempDirs.push(tmpDir);
+
+    const env = loadEnv({
+      NODE_ENV: 'test',
+      SQLITE_DB_PATH: path.join(tmpDir, 'sweep.db'),
+      EVIDENCE_DIR: path.join(tmpDir, 'evidence'),
+      ALLOWED_WEB_ORIGIN: 'http://localhost:5173',
+    });
+    const { db, sqlite } = openDatabase(env.SQLITE_DB_PATH);
+    await seedDatabase({ db, sqlite, nowMs: fakeNow });
+
+    const failingRunner: CodeExecutionAdapter = {
+      async runSampleTests() {
+        return [];
+      },
+      async gradeHiddenTests() {
+        throw new Error('Simulated sweeper grader failure');
+      },
+      async recoverStrandedGradingJobs() {
+        return 0;
+      },
+    };
+
+    const ctx = await buildServer({
+      db,
+      sqlite,
+      env,
+      nowFn: () => fakeNow,
+      codeRunner: failingRunner,
+      appendAuditActionSync: createNoopAuditSync(),
+      enableSweeper: true,
+    });
+    ctx.app.addHook('onClose', async () => {
+      sqlite.close();
+    });
+    openContexts.push(ctx);
+
+    const sid = await loginStudent(ctx, 'student1@college.edu');
+    const { attemptId } = await consentAndStartAttempt(ctx, sid);
+    const endsAt = fakeNow + 60_000;
+    ctx.sqlite
+      .prepare(`UPDATE attempts SET started_at = ?, ends_at = ? WHERE id = ?`)
+      .run(fakeNow, endsAt, attemptId);
+
+    const putRes = await ctx.app.inject({
+      method: 'PUT',
+      url: `/api/attempts/${attemptId}/answers`,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: {
+        origin: ctx.env.ALLOWED_WEB_ORIGIN,
+        'x-requested-with': 'ProctoringClient',
+        'user-agent': 'VitestAgent/1.0',
+      },
+      payload: {
+        questionId: 'q-code-1',
+        response: { sourceCode: 'print(1)' },
+        clientRevision: 1,
+      },
+    });
+    expect(putRes.statusCode).toBe(200);
+
+    fakeNow = endsAt + SCORING_CONFIG_V1.autoSubmitGraceMs + 1_000;
+    const recordedErrors: Array<{ err: unknown; attemptId?: string }> = [];
+    const submittedCount = await sweepExpiredAttemptsOnce({
+      db: ctx.db,
+      sqlite: ctx.sqlite,
+      codeRunner: failingRunner,
+      evaluateAttemptSync: createTriageEvaluator({ db: ctx.db, nowFn: () => fakeNow }),
+      nowFn: () => fakeNow,
+      onError: (err, errorCtx) => {
+        recordedErrors.push({ err, attemptId: errorCtx?.attemptId });
+      },
+    });
+
+    expect(submittedCount).toBe(0);
+    expect(recordedErrors).toHaveLength(1);
+    expect(recordedErrors[0]!.attemptId).toBe(attemptId);
+    expect((recordedErrors[0]!.err as Error).message).toContain('Simulated sweeper grader failure');
+  });
+
+  it('Fix #5: GET /api/attempts/:id/sync on fresh heartbeatSeqStore hydrates MAX(seq) from CLIENT events and clamps SERVER-only events to 0', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proctor-sec-yug-sync-'));
+    tempDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'sync.db');
+    const evidenceDir = path.join(tmpDir, 'evidence');
+    const now = 1_760_000_000_000;
+
+    const env = loadEnv({
+      NODE_ENV: 'test',
+      SQLITE_DB_PATH: dbPath,
+      EVIDENCE_DIR: evidenceDir,
+      ALLOWED_WEB_ORIGIN: 'http://localhost:5173',
+    });
+
+    // Server instance 1: login, consent, start attempt
+    const opened1 = openDatabase(dbPath);
+    await seedDatabase({ db: opened1.db, sqlite: opened1.sqlite, nowMs: now });
+    const ctx1 = await buildServer({
+      db: opened1.db,
+      sqlite: opened1.sqlite,
+      env,
+      nowFn: () => now,
+      codeRunner: createCountingCodeRunner(),
+      appendAuditActionSync: createNoopAuditSync(),
+      enableSweeper: false,
+    });
+    const sid = await loginStudent(ctx1, 'student1@college.edu');
+    const { attemptId } = await consentAndStartAttempt(ctx1, sid);
+
+    // Only SERVER negative-seq event exists -> fresh store must clamp lastAcceptedSeq to 0
+    opened1.sqlite
+      .prepare(
+        `INSERT INTO violation_events
+         (id, attempt_id, seq, source, event_type, severity, client_start_ts, client_end_ts, server_received_at, duration_ms, peak_confidence, raw_metrics_json, is_correlated_artifact)
+         VALUES (?, ?, -1, 'SERVER', 'concurrent_session_detected', 'HARD', ?, ?, ?, 0, 1, '{}', 0)`,
+      )
+      .run(crypto.randomUUID(), attemptId, now, now, now);
+    await ctx1.app.close();
+    opened1.sqlite.close();
+
+    // Server instance 2 (fresh heartbeatSeqStore): SERVER-only negative seq -> lastAcceptedSeq: 0
+    const opened2 = openDatabase(dbPath);
+    const ctx2 = await buildServer({
+      db: opened2.db,
+      sqlite: opened2.sqlite,
+      env,
+      nowFn: () => now,
+      heartbeatSeqStore: new Map(),
+      codeRunner: createCountingCodeRunner(),
+      appendAuditActionSync: createNoopAuditSync(),
+      enableSweeper: false,
+    });
+    const syncServerOnly = await ctx2.app.inject({
+      method: 'GET',
+      url: `/api/attempts/${attemptId}/sync`,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: { 'user-agent': 'VitestAgent/1.0' },
+    });
+    expect(syncServerOnly.statusCode).toBe(200);
+    expect(syncServerOnly.json().lastAcceptedSeq).toBe(0);
+
+    // Persist CLIENT violation_events (seq 2 and 7)
+    opened2.sqlite
+      .prepare(
+        `INSERT INTO violation_events
+         (id, attempt_id, seq, source, event_type, severity, client_start_ts, client_end_ts, server_received_at, duration_ms, peak_confidence, raw_metrics_json, is_correlated_artifact)
+         VALUES
+           (?, ?, 2, 'CLIENT', 'head_away', 'SOFT', ?, ?, ?, 4500, 0.9, '{}', 0),
+           (?, ?, 7, 'CLIENT', 'tab_blur', 'SOFT', ?, ?, ?, 3500, 1.0, '{}', 0)`,
+      )
+      .run(
+        crypto.randomUUID(),
+        attemptId,
+        now,
+        now + 4500,
+        now,
+        crypto.randomUUID(),
+        attemptId,
+        now,
+        now + 3500,
+        now,
+      );
+    await ctx2.app.close();
+    opened2.sqlite.close();
+
+    // Server instance 3 (fresh empty heartbeatSeqStore): must hydrate MAX(seq) = 7
+    const opened3 = openDatabase(dbPath);
+    const ctx3 = await buildServer({
+      db: opened3.db,
+      sqlite: opened3.sqlite,
+      env,
+      nowFn: () => now,
+      heartbeatSeqStore: new Map(),
+      codeRunner: createCountingCodeRunner(),
+      appendAuditActionSync: createNoopAuditSync(),
+      enableSweeper: false,
+    });
+    ctx3.app.addHook('onClose', async () => {
+      opened3.sqlite.close();
+    });
+    openContexts.push(ctx3);
+
+    const syncHydrated = await ctx3.app.inject({
+      method: 'GET',
+      url: `/api/attempts/${attemptId}/sync`,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: { 'user-agent': 'VitestAgent/1.0' },
+    });
+    expect(syncHydrated.statusCode).toBe(200);
+    expect(syncHydrated.json().lastAcceptedSeq).toBe(7);
+  });
+
+  it('Fix #8: POST /submit with overdue unclaimed PENDING spot-check marks it MISSED, logs SERVER HARD server_spot_check_fail, and triages RED', async () => {
+    const fakeNow = 1_760_000_000_000;
+    const ctx = await createRealAuthTestStack({ nowFn: () => fakeNow });
+    const csrfHeaders = {
+      origin: ctx.env.ALLOWED_WEB_ORIGIN,
+      'x-requested-with': 'ProctoringClient',
+      'user-agent': 'VitestAgent/1.0',
+    };
+
+    const sid = await loginStudent(ctx, 'student1@college.edu');
+    const { attemptId } = await consentAndStartAttempt(ctx, sid);
+    ctx.sqlite
+      .prepare(`UPDATE attempts SET started_at = ?, ends_at = ? WHERE id = ?`)
+      .run(fakeNow - 60_000, fakeNow + 3_540_000, attemptId);
+
+    // Insert overdue unclaimed PENDING spot-check (deadline_at < fakeNow)
+    ctx.sqlite
+      .prepare(
+        `INSERT INTO spot_checks (id, attempt_id, nonce, liveness_type, expected_params_json, issued_at, deadline_at, responded_at, status)
+         VALUES (?, ?, ?, 'SILENT_KEYFRAME', '{}', ?, ?, NULL, 'PENDING')`,
+      )
+      .run('sc-submit-overdue', attemptId, 'nonce-overdue-1', fakeNow - 20_000, fakeNow - 10_000);
+
+    const submitRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/attempts/${attemptId}/submit`,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: csrfHeaders,
+      payload: {},
+    });
+    expect(submitRes.statusCode).toBe(200);
+    expect(submitRes.json().status).toBe('GRADED');
+    expect(submitRes.json().triageBucket).toBe('RED');
+
+    const scAfter = ctx.sqlite
+      .prepare(`SELECT status FROM spot_checks WHERE id = ?`)
+      .get('sc-submit-overdue') as { status: string };
+    expect(scAfter.status).toBe('MISSED');
+
+    const events = ctx.sqlite
+      .prepare(
+        `SELECT source, severity, event_type AS eventType, raw_metrics_json AS rawMetricsJson
+         FROM violation_events WHERE attempt_id = ?`,
+      )
+      .all(attemptId) as Array<{
+      source: string;
+      severity: string;
+      eventType: string;
+      rawMetricsJson: string;
+    }>;
+    expect(events).toHaveLength(1);
+    expect(events[0]!.source).toBe('SERVER');
+    expect(events[0]!.severity).toBe('HARD');
+    expect(events[0]!.eventType).toBe('server_spot_check_fail');
+    expect(JSON.parse(events[0]!.rawMetricsJson).reason).toBe('spot_check_missed_on_submit');
+  });
+
+  it('Fix #11: POST /api/attempts/:id/beacon-flush returns 401 UNAUTHORIZED when activeSessionId is revoked or expired', async () => {
+    let fakeNow = 1_760_000_000_000;
+    const ctx = await createRealAuthTestStack({ nowFn: () => fakeNow });
+    const csrfHeaders = {
+      origin: ctx.env.ALLOWED_WEB_ORIGIN,
+      'x-requested-with': 'ProctoringClient',
+      'user-agent': 'VitestAgent/1.0',
+    };
+
+    const sid = await loginStudent(ctx, 'student1@college.edu');
+    const consentRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/exams/exam-cs301-mid/attempts/consent',
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: csrfHeaders,
+      payload: { consentVersion: 'v1.0', accepted: true },
+    });
+    expect(consentRes.statusCode).toBe(201);
+    const attemptId = consentRes.json().attemptId as string;
+
+    ctx.sqlite
+      .prepare(`UPDATE attempts SET status = 'IN_PROGRESS', started_at = ?, ends_at = ? WHERE id = ?`)
+      .run(fakeNow, fakeNow + 600_000, attemptId);
+
+    const syncRes = await ctx.app.inject({
+      method: 'GET',
+      url: `/api/attempts/${attemptId}/sync`,
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: { 'user-agent': 'VitestAgent/1.0' },
+    });
+    expect(syncRes.statusCode).toBe(200);
+    const beaconToken = syncRes.json().beaconToken as string;
+
+    const attRow = ctx.sqlite
+      .prepare(`SELECT active_session_id AS activeSessionId FROM attempts WHERE id = ?`)
+      .get(attemptId) as { activeSessionId: string };
+
+    const payload = JSON.stringify({ beaconToken, answers: [], events: [] });
+
+    // 1) Revoke active session -> 401 UNAUTHORIZED
+    ctx.sqlite
+      .prepare(`UPDATE sessions SET revoked_at = ? WHERE id = ?`)
+      .run(fakeNow, attRow.activeSessionId);
+
+    const revokedRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/attempts/${attemptId}/beacon-flush`,
+      headers: {
+        origin: ctx.env.ALLOWED_WEB_ORIGIN,
+        'content-type': 'text/plain',
+      },
+      payload,
+    });
+    expect(revokedRes.statusCode).toBe(401);
+    expect(revokedRes.json().error).toBe('UNAUTHORIZED');
+
+    // 2) Clear revoked_at, set expires_at <= now -> 401 UNAUTHORIZED
+    ctx.sqlite
+      .prepare(`UPDATE sessions SET revoked_at = NULL, expires_at = ? WHERE id = ?`)
+      .run(fakeNow, attRow.activeSessionId);
+
+    const expiredRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/attempts/${attemptId}/beacon-flush`,
+      headers: {
+        origin: ctx.env.ALLOWED_WEB_ORIGIN,
+        'content-type': 'text/plain',
+      },
+      payload,
+    });
+    expect(expiredRes.statusCode).toBe(401);
+    expect(expiredRes.json().error).toBe('UNAUTHORIZED');
+  });
+
+  it('Fix #8 clock consistency: buildServer({ nowFn }) propagates nowFn to default evaluateAttemptSync for unsubmitted attempts', async () => {
+    const fakeNow = 1_700_000_000_000;
+    const ctx = await createRealAuthTestStack({ nowFn: () => fakeNow });
+    const csrfHeaders = {
+      origin: ctx.env.ALLOWED_WEB_ORIGIN,
+      'x-requested-with': 'ProctoringClient',
+      'user-agent': 'VitestAgent/1.0',
+    };
+
+    const sid = await loginStudent(ctx, 'student1@college.edu');
+    const consentRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/exams/exam-cs301-mid/attempts/consent',
+      cookies: { [SESSION_COOKIE_NAME]: sid },
+      headers: csrfHeaders,
+      payload: { consentVersion: 'v1.0', accepted: true },
+    });
+    expect(consentRes.statusCode).toBe(201);
+    const attemptId = consentRes.json().attemptId as string;
+
+    ctx.sqlite
+      .prepare(`UPDATE attempts SET status = 'IN_PROGRESS', started_at = ?, ends_at = ? WHERE id = ?`)
+      .run(fakeNow, fakeNow + 60_000, attemptId);
+
+    // Active PENDING spot-check with deadline 10s in the future relative to fakeNow
+    ctx.sqlite
+      .prepare(
+        `INSERT INTO spot_checks (id, attempt_id, nonce, liveness_type, expected_params_json, issued_at, deadline_at, responded_at, status)
+         VALUES (?, ?, ?, 'SILENT_KEYFRAME', '{}', ?, ?, NULL, 'PENDING')`,
+      )
+      .run('sc-clock-probe', attemptId, 'nonce-clock-probe', fakeNow, fakeNow + 10_000);
+
+    const res = ctx.deps.evaluateAttemptSync(attemptId);
+    expect(res.triageBucket).toBe('GREEN');
+    expect(res.riskSummary.hardCount).toBe(0);
+  });
 });

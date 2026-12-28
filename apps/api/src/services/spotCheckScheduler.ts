@@ -22,30 +22,70 @@ function timingSafeStringEqual(a: string, b: string): boolean {
   return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
 }
 
+const PROCESS_FALLBACK_NONCE_SECRET = crypto.randomBytes(32).toString('hex');
+const DEFAULT_MAX_RESTART_NONCE_AGE_MS = 12 * 60 * 60 * 1000;
+const NONCE_GEN_PATTERN = /^[1-9]\d*$/;
+const NONCE_TS_PATTERN = /^\d+$/;
+const NONCE_HEX32_PATTERN = /^[0-9a-f]{32}$/;
+
+export interface HeartbeatNonceStoreOptions {
+  hmacSecret?: string;
+  nowFn?: () => number;
+  maxRestartAgeMs?: number;
+}
+
 /**
  * Rolling 2-nonce heartbeat challenge store implementing frozen Seam 2 (`HeartbeatNonceStore`).
- * - Stores [currentNonce, optional one-time previousNonce].
- * - Consuming currentNonce promotes it to previousNonce (tolerating 1 lost Wi-Fi response).
- * - Consuming previousNonce (lost-packet recovery) clears the fallback slot so previousNonce
- *   can NEVER be replayed repeatedly.
+ * - Issues HMAC-SHA256-signed nonces (`<gen>.<ts>.<randHex32>.<macHex32>`).
+ * - Normal runtime (`store.has(attemptId)`): strictly validates against in-memory [current, prev]
+ *   rolling window without stateless fallback so expired replays fail with `valid: false`.
+ * - Server restart cache miss (`!store.has(attemptId)`): verifies attemptId-bound HMAC + timestamp
+ *   age, then rotates to `gen + 1` and hydrates the in-memory window.
  */
-export function createHeartbeatNonceStore(): HeartbeatNonceStore {
-  const store = new Map<string, [string] | [string, string]>();
+export function createHeartbeatNonceStore(
+  options?: HeartbeatNonceStoreOptions,
+): HeartbeatNonceStore {
+  const secret = options?.hmacSecret ?? PROCESS_FALLBACK_NONCE_SECRET;
+  const nowFn = options?.nowFn ?? (() => Date.now());
+  const maxRestartAgeMs = options?.maxRestartAgeMs ?? DEFAULT_MAX_RESTART_NONCE_AGE_MS;
+  const store = new Map<string, { current: string; prev?: string; gen: number }>();
+
+  function computeNonceMac(
+    attemptId: string,
+    genStr: string,
+    tsStr: string,
+    randHex32: string,
+  ): string {
+    return crypto
+      .createHmac('sha256', secret)
+      .update(`${attemptId}:${genStr}:${tsStr}:${randHex32}`)
+      .digest('hex')
+      .slice(0, 32);
+  }
+
+  function mintNonce(attemptId: string, gen: number): string {
+    const genStr = String(gen);
+    const tsStr = String(nowFn());
+    const randHex32 = crypto.randomBytes(16).toString('hex');
+    const macHex32 = computeNonceMac(attemptId, genStr, tsStr, randHex32);
+    return `${genStr}.${tsStr}.${randHex32}.${macHex32}`;
+  }
 
   return {
     issueNonce(attemptId: string): string {
-      const next = crypto.randomBytes(16).toString('hex');
       const existing = store.get(attemptId);
+      const gen = existing ? existing.gen + 1 : 1;
+      const next = mintNonce(attemptId, gen);
       if (existing) {
-        store.set(attemptId, [next, existing[0]]);
+        store.set(attemptId, { current: next, prev: existing.current, gen });
       } else {
-        store.set(attemptId, [next]);
+        store.set(attemptId, { current: next, gen });
       }
       return next;
     },
 
     getCurrentNonce(attemptId: string): string | null {
-      return store.get(attemptId)?.[0] ?? null;
+      return store.get(attemptId)?.current ?? null;
     },
 
     validateAndRotateNonce(
@@ -53,27 +93,62 @@ export function createHeartbeatNonceStore(): HeartbeatNonceStore {
       providedNonce: string,
     ): { valid: boolean; nextNonce: string | null } {
       const entry = store.get(attemptId);
-      if (!entry) {
+      if (entry) {
+        const matchesCurrent = timingSafeStringEqual(entry.current, providedNonce);
+        const matchesPrev =
+          entry.prev !== undefined && timingSafeStringEqual(entry.prev, providedNonce);
+
+        if (!matchesCurrent && !matchesPrev) {
+          return { valid: false, nextNonce: null };
+        }
+
+        const nextGen = entry.gen + 1;
+        const next = mintNonce(attemptId, nextGen);
+        if (matchesCurrent) {
+          // Normal progression: keep currentNonce as 1-packet-loss fallback
+          store.set(attemptId, { current: next, prev: entry.current, gen: nextGen });
+        } else {
+          // Fallback recovery used: permanently expire prevNonce and lost currentNonce
+          store.set(attemptId, { current: next, gen: nextGen });
+        }
+
+        return { valid: true, nextNonce: next };
+      }
+
+      // Server restart cache miss: verify signed nonce segments, HMAC bound to attemptId, and age
+      const parts = providedNonce.split('.');
+      if (parts.length !== 4) {
+        return { valid: false, nextNonce: null };
+      }
+      const [genStr, tsStr, randHex32, macHex32] = parts as [string, string, string, string];
+      if (
+        !NONCE_GEN_PATTERN.test(genStr) ||
+        !NONCE_TS_PATTERN.test(tsStr) ||
+        !NONCE_HEX32_PATTERN.test(randHex32) ||
+        !NONCE_HEX32_PATTERN.test(macHex32)
+      ) {
         return { valid: false, nextNonce: null };
       }
 
-      const [currentNonce, prevNonce] = entry;
-      const matchesCurrent = timingSafeStringEqual(currentNonce, providedNonce);
-      const matchesPrev = prevNonce !== undefined && timingSafeStringEqual(prevNonce, providedNonce);
-
-      if (!matchesCurrent && !matchesPrev) {
+      const gen = Number(genStr);
+      const ts = Number(tsStr);
+      if (!Number.isSafeInteger(gen) || gen < 1 || !Number.isSafeInteger(ts)) {
         return { valid: false, nextNonce: null };
       }
 
-      const next = crypto.randomBytes(16).toString('hex');
-      if (matchesCurrent) {
-        // Normal progression: keep currentNonce as 1-packet-loss fallback
-        store.set(attemptId, [next, currentNonce]);
-      } else {
-        // Fallback recovery used: permanently expire prevNonce and lost currentNonce
-        store.set(attemptId, [next]);
+      const expectedMac = computeNonceMac(attemptId, genStr, tsStr, randHex32);
+      if (!timingSafeStringEqual(macHex32, expectedMac)) {
+        return { valid: false, nextNonce: null };
       }
 
+      const now = nowFn();
+      if (ts > now + 60_000 || now - ts > maxRestartAgeMs) {
+        return { valid: false, nextNonce: null };
+      }
+
+      const nextGen = gen + 1;
+      const next = mintNonce(attemptId, nextGen);
+      store.set(attemptId, { current: next, prev: providedNonce, gen: nextGen });
       return { valid: true, nextNonce: next };
     },
   };

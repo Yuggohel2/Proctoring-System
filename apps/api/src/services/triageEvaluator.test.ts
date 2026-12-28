@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
+import { eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import { openDatabase } from '../db/index.js';
-import { attempts, courses, exams, sessions, users, violationEvents } from '../db/schema.js';
+import { attempts, courses, exams, sessions, spotChecks, users, violationEvents } from '../db/schema.js';
 import { createTriageEvaluator } from './triageEvaluator.js';
 
 function createDbWithAttempt(
@@ -111,7 +112,7 @@ function createDbWithAttempt(
   };
 
   const evaluate = createTriageEvaluator({ db });
-  return { sqlite, addEvent, evaluate };
+  return { db, sqlite, now, addEvent, evaluate };
 }
 
 describe('triageEvaluator (ruleVersion v1.0 — 16 edge cases)', () => {
@@ -412,6 +413,152 @@ describe('triageEvaluator (ruleVersion v1.0 — 16 edge cases)', () => {
       expect(hCam.evaluate('att-1').triageBucket).toBe('AMBER');
     } finally {
       hCam.sqlite.close();
+    }
+  });
+
+  it('21. enforces face_missing duration boundary: 19_999ms -> GREEN (SOFT) vs 20_000ms -> RED (HARD)', () => {
+    const hBelow = createDbWithAttempt();
+    try {
+      hBelow.addEvent({ eventType: 'face_missing', severity: 'SOFT', durationMs: 19_999 });
+      const resBelow = hBelow.evaluate('att-1');
+      expect(resBelow.triageBucket).toBe('GREEN');
+      expect(resBelow.riskSummary.hardCount).toBe(0);
+      expect(resBelow.riskSummary.softCount).toBe(1);
+    } finally {
+      hBelow.sqlite.close();
+    }
+
+    const hExact = createDbWithAttempt();
+    try {
+      hExact.addEvent({ eventType: 'face_missing', severity: 'SOFT', durationMs: 20_000 });
+      const resExact = hExact.evaluate('att-1');
+      expect(resExact.triageBucket).toBe('RED');
+      expect(resExact.riskSummary.hardCount).toBe(1);
+    } finally {
+      hExact.sqlite.close();
+    }
+  });
+
+  it('22. Fix #8: flags overdue PENDING or MISSED spot-checks as RED without double-counting or penalizing on-time submit', () => {
+    // 1) Overdue unclaimed PENDING spot-check (deadlineAt < submittedAt ?? nowFn()) -> RED
+    const hOverdue = createDbWithAttempt();
+    try {
+      const submittedAt = hOverdue.now + 10_000;
+      hOverdue.db
+        .update(attempts)
+        .set({ submittedAt })
+        .where(eq(attempts.id, 'att-1'))
+        .run();
+      hOverdue.db
+        .insert(spotChecks)
+        .values({
+          id: 'sc-overdue',
+          attemptId: 'att-1',
+          nonce: 'n-overdue',
+          livenessType: 'SILENT_KEYFRAME',
+          expectedParamsJson: '{}',
+          issuedAt: hOverdue.now,
+          deadlineAt: submittedAt - 1,
+          respondedAt: null,
+          status: 'PENDING',
+        })
+        .run();
+
+      const res = hOverdue.evaluate('att-1');
+      expect(res.triageBucket).toBe('RED');
+      expect(res.riskSummary.hardCount).toBe(1);
+      expect(res.riskSummary.redReasons).toContain('hard:server_spot_check_fail');
+    } finally {
+      hOverdue.sqlite.close();
+    }
+
+    // 2) MISSED spot-check -> RED
+    const hMissed = createDbWithAttempt();
+    try {
+      hMissed.db
+        .insert(spotChecks)
+        .values({
+          id: 'sc-missed',
+          attemptId: 'att-1',
+          nonce: 'n-missed',
+          livenessType: 'SCREEN_LUMINANCE',
+          expectedParamsJson: '{}',
+          issuedAt: hMissed.now,
+          deadlineAt: hMissed.now + 4_000,
+          respondedAt: null,
+          status: 'MISSED',
+        })
+        .run();
+
+      const res = hMissed.evaluate('att-1');
+      expect(res.triageBucket).toBe('RED');
+      expect(res.riskSummary.hardCount).toBe(1);
+      expect(res.riskSummary.redReasons).toContain('hard:server_spot_check_fail');
+    } finally {
+      hMissed.sqlite.close();
+    }
+
+    // 3) Does NOT double-count when violation_events already has server_spot_check_fail
+    const hNoDouble = createDbWithAttempt();
+    try {
+      hNoDouble.db
+        .insert(spotChecks)
+        .values({
+          id: 'sc-already-logged',
+          attemptId: 'att-1',
+          nonce: 'n-logged',
+          livenessType: 'SILENT_KEYFRAME',
+          expectedParamsJson: '{}',
+          issuedAt: hNoDouble.now,
+          deadlineAt: hNoDouble.now + 10_000,
+          respondedAt: null,
+          status: 'MISSED',
+        })
+        .run();
+      hNoDouble.addEvent({ eventType: 'server_spot_check_fail', severity: 'HARD', source: 'SERVER' });
+
+      const res = hNoDouble.evaluate('att-1');
+      expect(res.triageBucket).toBe('RED');
+      expect(res.riskSummary.hardCount).toBe(1);
+    } finally {
+      hNoDouble.sqlite.close();
+    }
+
+    // 4) Does NOT falsely penalize a PENDING spot-check whose deadlineAt >= attempt.submittedAt
+    //    even if createTriageEvaluator runs later when nowFn() > deadlineAt
+    const hOnTime = createDbWithAttempt();
+    try {
+      const submittedAt = hOnTime.now + 5_000;
+      const deadlineAt = submittedAt; // boundary: deadlineAt >= submittedAt
+      hOnTime.db
+        .update(attempts)
+        .set({ submittedAt })
+        .where(eq(attempts.id, 'att-1'))
+        .run();
+      hOnTime.db
+        .insert(spotChecks)
+        .values({
+          id: 'sc-on-time',
+          attemptId: 'att-1',
+          nonce: 'n-on-time',
+          livenessType: 'SILENT_KEYFRAME',
+          expectedParamsJson: '{}',
+          issuedAt: hOnTime.now,
+          deadlineAt,
+          respondedAt: null,
+          status: 'PENDING',
+        })
+        .run();
+
+      const evalLater = createTriageEvaluator({
+        db: hOnTime.db,
+        nowFn: () => deadlineAt + 60_000,
+      });
+      const res = evalLater('att-1');
+      expect(res.triageBucket).toBe('GREEN');
+      expect(res.riskSummary.hardCount).toBe(0);
+    } finally {
+      hOnTime.sqlite.close();
     }
   });
 });

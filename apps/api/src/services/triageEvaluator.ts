@@ -7,10 +7,11 @@ import {
 } from '@proctor/shared';
 import type { EvaluateAttemptSync } from '../contracts/mlAndTriage.js';
 import type { AppDatabase } from '../db/index.js';
-import { attempts, exams, violationEvents } from '../db/schema.js';
+import { attempts, exams, spotChecks, violationEvents } from '../db/schema.js';
 
 export interface TriageEvaluatorDeps {
   db: AppDatabase;
+  nowFn?: () => number;
 }
 
 export interface TriageEvalOptions {
@@ -349,12 +350,14 @@ export function evaluateEvents(
  */
 export function createTriageEvaluator(deps: TriageEvaluatorDeps): EvaluateAttemptSync {
   const { db } = deps;
+  const nowFn = deps.nowFn ?? (() => Date.now());
 
   return (attemptId: string) => {
     const attempt = db
       .select({
         examId: attempts.examId,
         accommodationJson: attempts.accommodationJson,
+        submittedAt: attempts.submittedAt,
       })
       .from(attempts)
       .where(eq(attempts.id, attemptId))
@@ -383,6 +386,39 @@ export function createTriageEvaluator(deps: TriageEvaluatorDeps): EvaluateAttemp
       .where(eq(violationEvents.attemptId, attemptId))
       .all();
 
-    return evaluateEvents(rows, accommodations, { ignoreExternalDisplayForDemo });
+    const cutoffMs = attempt.submittedAt ?? nowFn();
+    const spotCheckRows = db
+      .select({
+        status: spotChecks.status,
+        respondedAt: spotChecks.respondedAt,
+        deadlineAt: spotChecks.deadlineAt,
+      })
+      .from(spotChecks)
+      .where(eq(spotChecks.attemptId, attemptId))
+      .all();
+
+    const hasMissedOrOverdueSpotCheck = spotCheckRows.some(
+      (sc) =>
+        sc.status === 'MISSED' ||
+        (sc.status === 'PENDING' && sc.respondedAt === null && sc.deadlineAt < cutoffMs),
+    );
+    const hasServerSpotCheckFail = rows.some(
+      (r) => r.eventType === 'server_spot_check_fail' && !r.isCorrelatedArtifact,
+    );
+
+    const eventsForTriage: ViolationRowLike[] =
+      hasMissedOrOverdueSpotCheck && !hasServerSpotCheckFail
+        ? [
+            ...rows,
+            {
+              eventType: 'server_spot_check_fail',
+              severity: 'HARD',
+              durationMs: 0,
+              isCorrelatedArtifact: false,
+            },
+          ]
+        : rows;
+
+    return evaluateEvents(eventsForTriage, accommodations, { ignoreExternalDisplayForDemo });
   };
 }

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -8,6 +9,7 @@ import type SharpType from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EnrollRequestSchema, SCORING_CONFIG_V1 } from '../../packages/shared/src/index.js';
 import { openDatabase } from '../../apps/api/src/db/index.js';
+import { seedDatabase } from '../../apps/api/src/db/seedHelper.js';
 import {
   attempts,
   auditActions,
@@ -17,7 +19,9 @@ import {
   users,
 } from '../../apps/api/src/db/schema.js';
 import { loadEnv } from '../../apps/api/src/env.js';
+import { SESSION_COOKIE_NAME } from '../../apps/api/src/plugins/security.js';
 import { proctoringRoutes } from '../../apps/api/src/routes/proctoring.js';
+import { buildServer } from '../../apps/api/src/server.js';
 import { createDpdpPurgeCron } from '../../apps/api/src/services/dpdpPurgeCron.js';
 import { OnnxServerFaceVerifier } from '../../apps/api/src/services/serverFaceVerifier.js';
 import {
@@ -920,6 +924,484 @@ describe('Security: Nisharg — ML, Telemetry, Evidence & DPDP (#6, #7, #8, #9, 
         await stack2.app.close();
         stack2.sqlite.close();
       }
+    } finally {
+      await stack.app.close();
+      stack.sqlite.close();
+    }
+  });
+});
+
+describe('Security: Nisharg — Hardening Fixes #6, #7, #10 (always-run, no ML fixtures required)', () => {
+  it('Fix #6: NAT-safe rateLimitKeyBySessionOrIp isolates /enroll, /heartbeat, /spot-check, and /evidence buckets per session cookie on same IP', async () => {
+    const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'proctor-sec-nisharg-nat-'));
+    tempDirs.push(tmpDir);
+
+    const now = 1_760_000_000_000;
+    const env = loadEnv({
+      NODE_ENV: 'test',
+      SQLITE_DB_PATH: path.join(tmpDir, 'nat.db'),
+      EVIDENCE_DIR: path.join(tmpDir, 'evidence'),
+      ALLOWED_WEB_ORIGIN: 'http://localhost:5173',
+    });
+
+    const { db, sqlite } = openDatabase(env.SQLITE_DB_PATH);
+    await seedDatabase({ db, sqlite, nowMs: now });
+
+    const ctx = await buildServer({
+      db,
+      sqlite,
+      env,
+      nowFn: () => now,
+      enableSweeper: false,
+    });
+
+    try {
+      const loginAndConsent = async (email: string) => {
+        const loginRes = await ctx.app.inject({
+          method: 'POST',
+          url: '/api/auth/login',
+          headers: {
+            origin: env.ALLOWED_WEB_ORIGIN,
+            'x-requested-with': 'ProctoringClient',
+            'user-agent': 'NatSharedLab/1.0',
+          },
+          payload: { email, password: 'Pass@12345' },
+        });
+        expect(loginRes.statusCode).toBe(200);
+        const sid = loginRes.cookies.find((c) => c.name === SESSION_COOKIE_NAME)!.value;
+
+        const consentRes = await ctx.app.inject({
+          method: 'POST',
+          url: '/api/exams/exam-cs301-mid/attempts/consent',
+          cookies: { [SESSION_COOKIE_NAME]: sid },
+          headers: {
+            origin: env.ALLOWED_WEB_ORIGIN,
+            'x-requested-with': 'ProctoringClient',
+            'user-agent': 'NatSharedLab/1.0',
+          },
+          payload: { consentVersion: 'v1.0', accepted: true },
+        });
+        expect(consentRes.statusCode).toBe(201);
+        const attemptId = consentRes.json().attemptId as string;
+
+        sqlite
+          .prepare(`UPDATE attempts SET status = 'IN_PROGRESS', started_at = ?, ends_at = ? WHERE id = ?`)
+          .run(now, now + 3_600_000, attemptId);
+
+        const syncRes = await ctx.app.inject({
+          method: 'GET',
+          url: `/api/attempts/${attemptId}/sync`,
+          cookies: { [SESSION_COOKIE_NAME]: sid },
+          headers: { 'user-agent': 'NatSharedLab/1.0' },
+        });
+        expect(syncRes.statusCode).toBe(200);
+        const challengeNonce = syncRes.json().challengeNonce as string;
+        return { sid, attemptId, challengeNonce };
+      };
+
+      const stu1 = await loginAndConsent('student1@college.edu');
+      const stu2 = await loginAndConsent('student2@college.edu');
+
+      const hdrs = {
+        origin: env.ALLOWED_WEB_ORIGIN,
+        'x-requested-with': 'ProctoringClient',
+        'user-agent': 'NatSharedLab/1.0',
+      };
+
+      // 1) /enroll (max 10/min): exhaust session 1 -> 11th returns 429, session 2 unaffected
+      const badEnrollPayload = {
+        frameWebpBase64: 'invalid-base64-payload-over-16',
+        baselineMetrics: { baseYaw: 0, basePitch: 0, noiseFloorDb: -50 },
+        enrolledDeviceId: 'cam-nat',
+      };
+      for (let i = 0; i < 10; i++) {
+        const r = await ctx.app.inject({
+          method: 'POST',
+          url: `/api/attempts/${stu1.attemptId}/enroll`,
+          cookies: { [SESSION_COOKIE_NAME]: stu1.sid },
+          headers: hdrs,
+          payload: badEnrollPayload,
+        });
+        expect(r.statusCode).toBe(400);
+      }
+      const enroll429 = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/attempts/${stu1.attemptId}/enroll`,
+        cookies: { [SESSION_COOKIE_NAME]: stu1.sid },
+        headers: hdrs,
+        payload: badEnrollPayload,
+      });
+      expect(enroll429.statusCode).toBe(429);
+      expect(enroll429.json().error).toBe('RATE_LIMITED');
+
+      const enrollStu2 = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/attempts/${stu2.attemptId}/enroll`,
+        cookies: { [SESSION_COOKIE_NAME]: stu2.sid },
+        headers: hdrs,
+        payload: badEnrollPayload,
+      });
+      expect(enrollStu2.statusCode).toBe(400);
+
+      // 2) /heartbeat (max 20/min): exhaust session 1 -> 21st returns 429, session 2 gets 200
+      let nonce1 = stu1.challengeNonce;
+      for (let seq = 1; seq <= 20; seq++) {
+        const hb = await ctx.app.inject({
+          method: 'POST',
+          url: `/api/attempts/${stu1.attemptId}/heartbeat`,
+          cookies: { [SESSION_COOKIE_NAME]: stu1.sid },
+          headers: hdrs,
+          payload: { seq, challengeNonce: nonce1, events: [] },
+        });
+        expect(hb.statusCode).toBe(200);
+        nonce1 = hb.json().nextChallengeNonce as string;
+      }
+      const hb429 = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/attempts/${stu1.attemptId}/heartbeat`,
+        cookies: { [SESSION_COOKIE_NAME]: stu1.sid },
+        headers: hdrs,
+        payload: { seq: 21, challengeNonce: nonce1, events: [] },
+      });
+      expect(hb429.statusCode).toBe(429);
+      expect(hb429.json().error).toBe('RATE_LIMITED');
+
+      const hbStu2 = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/attempts/${stu2.attemptId}/heartbeat`,
+        cookies: { [SESSION_COOKIE_NAME]: stu2.sid },
+        headers: hdrs,
+        payload: { seq: 1, challengeNonce: stu2.challengeNonce, events: [] },
+      });
+      expect(hbStu2.statusCode).toBe(200);
+
+      // 3) /spot-check (max 10/min): exhaust session 1 -> 11th returns 429, session 2 unaffected
+      const spotPayload = {
+        nonce: 'nonexistent-spot-nonce',
+        primaryWebpBase64: MINIMAL_VALID_WEBP.toString('base64'),
+      };
+      for (let i = 0; i < 10; i++) {
+        const sc = await ctx.app.inject({
+          method: 'POST',
+          url: `/api/attempts/${stu1.attemptId}/spot-check`,
+          cookies: { [SESSION_COOKIE_NAME]: stu1.sid },
+          headers: hdrs,
+          payload: spotPayload,
+        });
+        expect(sc.statusCode).toBe(404);
+      }
+      const sc429 = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/attempts/${stu1.attemptId}/spot-check`,
+        cookies: { [SESSION_COOKIE_NAME]: stu1.sid },
+        headers: hdrs,
+        payload: spotPayload,
+      });
+      expect(sc429.statusCode).toBe(429);
+      expect(sc429.json().error).toBe('RATE_LIMITED');
+
+      const scStu2 = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/attempts/${stu2.attemptId}/spot-check`,
+        cookies: { [SESSION_COOKIE_NAME]: stu2.sid },
+        headers: hdrs,
+        payload: spotPayload,
+      });
+      expect(scStu2.statusCode).toBe(404);
+
+      // 4) /evidence (max 20/min): exhaust session 1 -> 21st returns 429, session 2 gets 200
+      const badEvidencePayload = {
+        reason: 'multi_face',
+        priorityRank: 2,
+        frameWebpBase64: 'invalid-base64-payload-over-16',
+        capturedAt: now,
+      };
+      for (let i = 0; i < 20; i++) {
+        const ev = await ctx.app.inject({
+          method: 'PUT',
+          url: `/api/attempts/${stu1.attemptId}/evidence`,
+          cookies: { [SESSION_COOKIE_NAME]: stu1.sid },
+          headers: hdrs,
+          payload: badEvidencePayload,
+        });
+        expect(ev.statusCode).toBe(400);
+      }
+      const ev429 = await ctx.app.inject({
+        method: 'PUT',
+        url: `/api/attempts/${stu1.attemptId}/evidence`,
+        cookies: { [SESSION_COOKIE_NAME]: stu1.sid },
+        headers: hdrs,
+        payload: badEvidencePayload,
+      });
+      expect(ev429.statusCode).toBe(429);
+      expect(ev429.json().error).toBe('RATE_LIMITED');
+
+      const evStu2 = await ctx.app.inject({
+        method: 'PUT',
+        url: `/api/attempts/${stu2.attemptId}/evidence`,
+        cookies: { [SESSION_COOKIE_NAME]: stu2.sid },
+        headers: hdrs,
+        payload: {
+          reason: 'multi_face',
+          priorityRank: 2,
+          frameWebpBase64: MINIMAL_VALID_WEBP.toString('base64'),
+          capturedAt: now,
+        },
+      });
+      expect(evStu2.statusCode).toBe(200);
+    } finally {
+      await ctx.app.close();
+      sqlite.close();
+    }
+  });
+
+  it('Fix #7: proctoringRoutes restart with fresh createHeartbeatNonceStore accepts valid HMAC nonce once without false tamper, then rejects older replay', async () => {
+    const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'proctor-sec-nisharg-r7-'));
+    tempDirs.push(tmpDir);
+
+    let fakeNow = 1_760_000_000_000;
+    const env = loadEnv({
+      NODE_ENV: 'test',
+      SQLITE_DB_PATH: path.join(tmpDir, 'restart.db'),
+      EVIDENCE_DIR: tmpDir,
+    });
+    const { db, sqlite } = openDatabase(env.SQLITE_DB_PATH);
+
+    db.insert(users)
+      .values([
+        {
+          id: 'prof-r7',
+          role: 'PROFESSOR',
+          enrollmentNo: 'PR7',
+          name: 'Prof R7',
+          email: 'pr7@test.edu',
+          passwordHash: 'h',
+          dobSource: 'ERP_VERIFIED',
+          isAdultVerified: true,
+          createdAt: fakeNow,
+        },
+        {
+          id: 'stu-r7',
+          role: 'STUDENT',
+          enrollmentNo: 'SR7',
+          name: 'Stu R7',
+          email: 'sr7@test.edu',
+          passwordHash: 'h',
+          dobSource: 'ERP_VERIFIED',
+          isAdultVerified: true,
+          createdAt: fakeNow,
+        },
+      ])
+      .run();
+    db.insert(sessions)
+      .values({
+        id: 'sess-r7',
+        userId: 'stu-r7',
+        tokenHash: 'tok-r7',
+        ipPrefix: '127.0.0',
+        userAgentHash: 'ua-r7',
+        createdAt: fakeNow,
+        expiresAt: fakeNow + 3_600_000,
+      })
+      .run();
+    db.insert(courses)
+      .values({ id: 'course-r7', code: 'R7', title: 'R7', professorId: 'prof-r7' })
+      .run();
+    db.insert(exams)
+      .values({
+        id: 'exam-r7',
+        courseId: 'course-r7',
+        title: 'Restart Exam',
+        status: 'ACTIVE',
+        startsAt: fakeNow - 60_000,
+        endsAt: fakeNow + 3_600_000,
+        durationMin: 60,
+        createdAt: fakeNow,
+      })
+      .run();
+    db.insert(attempts)
+      .values({
+        id: 'att-r7',
+        examId: 'exam-r7',
+        studentId: 'stu-r7',
+        status: 'IN_PROGRESS',
+        activeSessionId: 'sess-r7',
+        questionOrderSeed: 'seed-r7',
+        consentAcceptedAt: fakeNow,
+        consentVersion: 'v1',
+        consentIpHash: 'ip',
+        startedAt: fakeNow,
+        endsAt: fakeNow + 3_600_000,
+      })
+      .run();
+
+    const faceVerifier = new OnnxServerFaceVerifier();
+    const evidenceStorage = createEvidenceStorageService({
+      db,
+      sqlite,
+      evidenceDir: tmpDir,
+      encKeyV1Hex: env.EVIDENCE_ENC_KEY_V1,
+      nowFn: () => fakeNow,
+    });
+
+    const guard = async () => {};
+    const storeBefore = createHeartbeatNonceStore({
+      hmacSecret: env.BEACON_HMAC_SECRET,
+      nowFn: () => fakeNow,
+    });
+    const app1 = Fastify({ logger: false, bodyLimit: 256 * 1024 });
+    await app1.register(proctoringRoutes, {
+      db,
+      sqlite,
+      env,
+      faceVerifier,
+      evidenceStorage,
+      nonceStore: storeBefore,
+      studentAttemptPreHandlers: [guard],
+      enrollPreHandlers: [guard],
+      nowFn: () => fakeNow,
+    });
+
+    const n1 = storeBefore.issueNonce('att-r7');
+    const hb1 = await app1.inject({
+      method: 'POST',
+      url: '/api/attempts/att-r7/heartbeat',
+      payload: { seq: 1, challengeNonce: n1, events: [] },
+    });
+    expect(hb1.statusCode).toBe(200);
+    const n2 = hb1.json().nextChallengeNonce as string;
+
+    const hb2 = await app1.inject({
+      method: 'POST',
+      url: '/api/attempts/att-r7/heartbeat',
+      payload: { seq: 2, challengeNonce: n2, events: [] },
+    });
+    expect(hb2.statusCode).toBe(200);
+    const n3 = hb2.json().nextChallengeNonce as string;
+    await app1.close();
+
+    // Simulate server restart with brand-new empty nonce store (also seed another attempt entry so store is non-empty)
+    fakeNow += 5_000;
+    const storeAfter = createHeartbeatNonceStore({
+      hmacSecret: env.BEACON_HMAC_SECRET,
+      nowFn: () => fakeNow,
+    });
+    storeAfter.issueNonce('att-other-live');
+
+    const app2 = Fastify({ logger: false, bodyLimit: 256 * 1024 });
+    await app2.register(proctoringRoutes, {
+      db,
+      sqlite,
+      env,
+      faceVerifier,
+      evidenceStorage,
+      nonceStore: storeAfter,
+      studentAttemptPreHandlers: [guard],
+      enrollPreHandlers: [guard],
+      nowFn: () => fakeNow,
+    });
+
+    try {
+      // Valid HMAC nonce n3 accepted cleanly after restart -> zero false worker_or_camera_tamper
+      const hbAfterRestart = await app2.inject({
+        method: 'POST',
+        url: '/api/attempts/att-r7/heartbeat',
+        payload: { seq: 3, challengeNonce: n3, events: [] },
+      });
+      expect(hbAfterRestart.statusCode).toBe(200);
+      expect(hbAfterRestart.json().nextChallengeNonce).toBeTruthy();
+
+      const tamperBeforeReplay = sqlite
+        .prepare(`SELECT id FROM violation_events WHERE attempt_id = 'att-r7' AND event_type = 'worker_or_camera_tamper'`)
+        .all();
+      expect(tamperBeforeReplay).toHaveLength(0);
+
+      // Replaying older expired n1 after restart hydration MUST be rejected (403 INVALID_NONCE) + HARD tamper
+      const replayRes = await app2.inject({
+        method: 'POST',
+        url: '/api/attempts/att-r7/heartbeat',
+        payload: { seq: 4, challengeNonce: n1, events: [] },
+      });
+      expect(replayRes.statusCode).toBe(403);
+      expect(replayRes.json().error).toBe('INVALID_NONCE');
+
+      const tamperAfterReplay = sqlite
+        .prepare(
+          `SELECT severity, raw_metrics_json AS rawMetricsJson
+           FROM violation_events WHERE attempt_id = 'att-r7' AND event_type = 'worker_or_camera_tamper'`,
+        )
+        .all() as Array<{ severity: string; rawMetricsJson: string }>;
+      expect(tamperAfterReplay).toHaveLength(1);
+      expect(tamperAfterReplay[0]!.severity).toBe('HARD');
+      expect(JSON.parse(tamperAfterReplay[0]!.rawMetricsJson).reason).toBe('invalid_nonce_replay');
+    } finally {
+      await app2.close();
+      sqlite.close();
+    }
+  });
+
+  it('Fix #10: POST /api/attempts/:id/enroll rejects non-ACTIVE exam status and out-of-window timestamps with 409 INVALID_STATE_TRANSITION', async () => {
+    const tmpDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'proctor-sec-nisharg-r10-'));
+    tempDirs.push(tmpDir);
+    const erpStubPath = path.join(tmpDir, 'erp-stub.webp');
+    await fsPromises.writeFile(erpStubPath, MINIMAL_VALID_WEBP);
+
+    const stack = await createRealTestStack({
+      attemptStatus: 'CONSENTED',
+      erpPhotoPath: erpStubPath,
+    });
+
+    try {
+      const payload = {
+        frameWebpBase64: MINIMAL_VALID_WEBP.toString('base64'),
+        baselineMetrics: { baseYaw: 0, basePitch: 0, noiseFloorDb: -50 },
+        enrolledDeviceId: 'cam-1',
+      };
+      const baseNow = stack.getNow();
+
+      // 1) exam.status === 'PUBLISHED' -> 409
+      stack.sqlite.prepare(`UPDATE exams SET status = 'PUBLISHED' WHERE id = 'exam-sec'`).run();
+      const rPublished = await stack.app.inject({
+        method: 'POST',
+        url: '/api/attempts/att-sec/enroll',
+        payload,
+      });
+      expect(rPublished.statusCode).toBe(409);
+      expect(rPublished.json().error).toBe('INVALID_STATE_TRANSITION');
+
+      // 2) exam.status === 'CLOSED' -> 409
+      stack.sqlite.prepare(`UPDATE exams SET status = 'CLOSED' WHERE id = 'exam-sec'`).run();
+      const rClosed = await stack.app.inject({
+        method: 'POST',
+        url: '/api/attempts/att-sec/enroll',
+        payload,
+      });
+      expect(rClosed.statusCode).toBe(409);
+      expect(rClosed.json().error).toBe('INVALID_STATE_TRANSITION');
+
+      // 3) exam.status === 'ACTIVE', now < exam.startsAt -> 409
+      stack.sqlite
+        .prepare(`UPDATE exams SET status = 'ACTIVE', starts_at = ?, ends_at = ? WHERE id = 'exam-sec'`)
+        .run(baseNow + 60_000, baseNow + 3_600_000);
+      const rEarly = await stack.app.inject({
+        method: 'POST',
+        url: '/api/attempts/att-sec/enroll',
+        payload,
+      });
+      expect(rEarly.statusCode).toBe(409);
+      expect(rEarly.json().error).toBe('INVALID_STATE_TRANSITION');
+
+      // 4) exam.status === 'ACTIVE', now >= exam.endsAt -> 409
+      stack.sqlite
+        .prepare(`UPDATE exams SET status = 'ACTIVE', starts_at = ?, ends_at = ? WHERE id = 'exam-sec'`)
+        .run(baseNow - 3_600_000, baseNow);
+      const rEnded = await stack.app.inject({
+        method: 'POST',
+        url: '/api/attempts/att-sec/enroll',
+        payload,
+      });
+      expect(rEnded.statusCode).toBe(409);
+      expect(rEnded.json().error).toBe('INVALID_STATE_TRANSITION');
     } finally {
       await stack.app.close();
       stack.sqlite.close();

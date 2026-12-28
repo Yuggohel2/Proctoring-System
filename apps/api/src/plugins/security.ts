@@ -256,14 +256,12 @@ export function createSecurityHelpers(deps: {
 
   const requireCsrf: preHandlerHookHandler = async (req: FastifyRequest, reply: FastifyReply) => {
     const originHeader = req.headers.origin;
-    if (originHeader !== undefined) {
-      const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
-      if (!origin || !timingSafeEqualStrings(origin, env.ALLOWED_WEB_ORIGIN)) {
-        return reply.code(403).send({
-          error: ERROR_CODES.CSRF_FAILED,
-          message: 'Origin mismatch',
-        });
-      }
+    const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+    if (!origin || !timingSafeEqualStrings(origin, env.ALLOWED_WEB_ORIGIN)) {
+      return reply.code(403).send({
+        error: ERROR_CODES.CSRF_FAILED,
+        message: 'Origin mismatch',
+      });
     }
 
     const xrwHeader = req.headers['x-requested-with'];
@@ -426,7 +424,7 @@ export function createSecurityHelpers(deps: {
 
     const providedRaw = req.headers['x-safeexambrowser-configkeyhash'];
     const provided = Array.isArray(providedRaw) ? providedRaw[0] : providedRaw;
-    if (!provided || !/^[0-9a-f]{64}$/.test(provided)) {
+    if (!provided || !/^[0-9a-fA-F]{64}$/.test(provided)) {
       return reply.code(403).send({
         error: ERROR_CODES.SEB_REQUIRED,
         message: 'Valid Safe Exam Browser config key hash required',
@@ -462,7 +460,7 @@ export function createSecurityHelpers(deps: {
         : `${proto}://${host}${urlWithoutFragment}`;
 
     const expected = sha256Hex(`${cleanAbsoluteUrl}${exam.sebConfigKeyHash.toLowerCase()}`);
-    if (!timingSafeEqualStrings(provided, expected)) {
+    if (!timingSafeEqualStrings(provided.toLowerCase(), expected)) {
       return reply.code(403).send({
         error: ERROR_CODES.SEB_REQUIRED,
         message: 'Safe Exam Browser config key hash mismatch',

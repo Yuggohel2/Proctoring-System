@@ -20,6 +20,7 @@ import type {
 import type { AppDatabase, SqliteConnection } from '../db/index.js';
 import { attempts, exams, spotChecks, users, violationEvents } from '../db/schema.js';
 import type { AppEnv } from '../env.js';
+import { rateLimitKeyBySessionOrIp } from '../plugins/security.js';
 import { hasWebpMagicBytes } from '../services/serverFaceVerifier.js';
 import {
   CohortCorrelationRing,
@@ -292,7 +293,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
     '/api/attempts/:id/enroll',
     {
       preHandler: enrollPreHandlers,
-      config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+      config: { rateLimit: { max: 10, timeWindow: '1 minute', keyGenerator: rateLimitKeyBySessionOrIp } },
     },
     async (req, reply) => {
       const parsed = EnrollRequestSchema.safeParse(req.body);
@@ -341,6 +342,14 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
         });
       }
 
+      const now = nowFn();
+      if (exam.status !== 'ACTIVE' || now < exam.startsAt || now >= exam.endsAt) {
+        return reply.code(409).send({
+          error: ERROR_CODES.INVALID_STATE_TRANSITION,
+          message: 'Exam is not currently open',
+        });
+      }
+
       let verifyRes: Awaited<ReturnType<ServerFaceVerifier['verifyEnrollment']>>;
       try {
         verifyRes = await faceVerifier.verifyEnrollment({
@@ -377,14 +386,6 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
             retryRemaining: SCORING_CONFIG_V1.erpEnrollmentMaxRetries - (usedRetries + 1),
           });
         }
-      }
-
-      const now = nowFn();
-      if (now >= exam.endsAt) {
-        return reply.code(409).send({
-          error: ERROR_CODES.INVALID_STATE_TRANSITION,
-          message: 'Exam window has already closed',
-        });
       }
 
       const savedAsset = await evidenceStorage.saveEncryptedEvidence({
@@ -500,7 +501,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
     {
       preHandler: basePreHandlers,
       bodyLimit: SCORING_CONFIG_V1.maxHeartbeatPayloadBytes,
-      config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+      config: { rateLimit: { max: 20, timeWindow: '1 minute', keyGenerator: rateLimitKeyBySessionOrIp } },
     },
     async (req, reply) => {
       const parsed = HeartbeatRequestSchema.safeParse(req.body);
@@ -714,7 +715,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
     '/api/attempts/:id/spot-check',
     {
       preHandler: basePreHandlers,
-      config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+      config: { rateLimit: { max: 10, timeWindow: '1 minute', keyGenerator: rateLimitKeyBySessionOrIp } },
     },
     async (req, reply) => {
       const parsed = SpotCheckRequestSchema.safeParse(req.body);
@@ -956,7 +957,7 @@ export const proctoringRoutes: FastifyPluginAsync<ProctoringRoutesOptions> = asy
     '/api/attempts/:id/evidence',
     {
       preHandler: basePreHandlers,
-      config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+      config: { rateLimit: { max: 20, timeWindow: '1 minute', keyGenerator: rateLimitKeyBySessionOrIp } },
     },
     async (req, reply) => {
       const parsed = EvidenceUploadRequestSchema.safeParse(req.body);

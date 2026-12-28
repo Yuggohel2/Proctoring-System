@@ -39,6 +39,94 @@ describe('createHeartbeatNonceStore (rolling 2-nonce window)', () => {
     // Unknown attempt fails
     expect(store.validateAndRotateNonce('unknown', n2).valid).toBe(false);
   });
+
+  it('Fix #7: default 0-arg store and { hmacSecret, nowFn } survive restart cache miss, rotate gen+1, and reject replay/tamper/stale', () => {
+    // 1) Default 0-arg constructor shares per-process fallback secret across restart
+    const storeBefore0 = createHeartbeatNonceStore();
+    const n1Default = storeBefore0.issueNonce('att-zero');
+    const storeAfter0 = createHeartbeatNonceStore();
+    const recovered0 = storeAfter0.validateAndRotateNonce('att-zero', n1Default);
+    expect(recovered0.valid).toBe(true);
+    expect(recovered0.nextNonce).toBeTruthy();
+    expect(recovered0.nextNonce!.startsWith('2.')).toBe(true);
+
+    // 2) Explicit { hmacSecret, nowFn, maxRestartAgeMs }
+    let fakeNow = 1_760_000_000_000;
+    const secret = 'test-restart-hmac-secret-32-chars-min';
+    const preRestart = createHeartbeatNonceStore({ hmacSecret: secret, nowFn: () => fakeNow });
+    const n1 = preRestart.issueNonce('att-r1');
+    const step1 = preRestart.validateAndRotateNonce('att-r1', n1);
+    expect(step1.valid).toBe(true);
+    const n2 = step1.nextNonce!;
+    expect(n2.startsWith('2.')).toBe(true);
+
+    // Restart with fresh empty in-memory store
+    fakeNow += 5_000;
+    const postRestart = createHeartbeatNonceStore({
+      hmacSecret: secret,
+      nowFn: () => fakeNow,
+      maxRestartAgeMs: 60_000,
+    });
+
+    // Valid n2 on cache miss -> accepted, rotates to gen+1 (3.), hydrates [n3, n2]
+    const rec = postRestart.validateAndRotateNonce('att-r1', n2);
+    expect(rec.valid).toBe(true);
+    const n3 = rec.nextNonce!;
+    expect(n3.startsWith('3.')).toBe(true);
+    expect(postRestart.getCurrentNonce('att-r1')).toBe(n3);
+
+    // Now att-r1 is in RAM: replaying older expired n1 MUST fail strictly
+    expect(postRestart.validateAndRotateNonce('att-r1', n1).valid).toBe(false);
+
+    // Advance one more step with n3 -> [n4, n3], expiring n2
+    const step3 = postRestart.validateAndRotateNonce('att-r1', n3);
+    expect(step3.valid).toBe(true);
+    expect(step3.nextNonce!.startsWith('4.')).toBe(true);
+    expect(postRestart.validateAndRotateNonce('att-r1', n2).valid).toBe(false);
+
+    // Cross-attempt replay on fresh store -> rejected
+    const freshStore = createHeartbeatNonceStore({
+      hmacSecret: secret,
+      nowFn: () => fakeNow,
+      maxRestartAgeMs: 60_000,
+    });
+    expect(freshStore.validateAndRotateNonce('att-other', n2).valid).toBe(false);
+
+    // Forged/tampered MAC or wrong secret -> rejected
+    const parts = n2.split('.');
+    const badMacChar = parts[3]!.startsWith('a') ? 'b' : 'a';
+    const tamperedMac = `${parts[0]}.${parts[1]}.${parts[2]}.${badMacChar}${parts[3]!.slice(1)}`;
+    expect(freshStore.validateAndRotateNonce('att-r1', tamperedMac).valid).toBe(false);
+
+    const wrongSecretStore = createHeartbeatNonceStore({
+      hmacSecret: 'different-secret-0123456789abcdef',
+      nowFn: () => fakeNow,
+    });
+    expect(wrongSecretStore.validateAndRotateNonce('att-r1', n2).valid).toBe(false);
+
+    // Bad segment formats -> rejected
+    for (const malformed of [
+      'plain-nonce',
+      'a.b.c',
+      `0.${parts[1]}.${parts[2]}.${parts[3]}`,
+      `1.notanumber.${parts[2]}.${parts[3]}`,
+      `1.${parts[1]}.short.${parts[3]}`,
+      `1.${parts[1]}.${parts[2]!.toUpperCase()}.${parts[3]}`,
+    ]) {
+      expect(freshStore.validateAndRotateNonce('att-r1', malformed).valid).toBe(false);
+    }
+
+    // Stale timestamp (> maxRestartAgeMs) -> rejected
+    fakeNow += 120_000;
+    expect(freshStore.validateAndRotateNonce('att-r1', n2).valid).toBe(false);
+
+    // Future timestamp (> now + 60_000) -> rejected
+    const futureStore = createHeartbeatNonceStore({
+      hmacSecret: secret,
+      nowFn: () => 1_760_000_000_000 - 120_000,
+    });
+    expect(futureStore.validateAndRotateNonce('att-r1', n2).valid).toBe(false);
+  });
 });
 
 describe('CohortCorrelationRing (10s window, cohort >= 10, affected >= 30%)', () => {
