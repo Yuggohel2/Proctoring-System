@@ -21,6 +21,7 @@ import { createTriageEvaluator } from '../triageEvaluator.js';
 
 export const DEFAULT_GRADER_IMAGE = 'proctor-py-grader:1.0';
 const MAX_HARNESS_INPUTS = 50;
+const MAX_HARNESS_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const MIN_TEST_TIME_LIMIT_MS = 50;
 const MAX_TEST_TIME_LIMIT_MS = 10_000;
 const MAX_EXEC_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -266,7 +267,7 @@ export function sanitizeHarnessPayload(
   if (tests.length > MAX_HARNESS_INPUTS) {
     throw new Error(`Test batch exceeds maximum of ${MAX_HARNESS_INPUTS} test cases`);
   }
-  return {
+  const payload: HarnessPayload = {
     sourceCode,
     inputs: tests.map((tc) => ({
       id: tc.id,
@@ -274,6 +275,10 @@ export function sanitizeHarnessPayload(
       timeLimitMs: clampTestTimeLimitMs(tc.timeLimitMs),
     })),
   };
+  if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_HARNESS_PAYLOAD_BYTES) {
+    throw new Error(`Harness payload exceeds ${MAX_HARNESS_PAYLOAD_BYTES} UTF-8 bytes`);
+  }
+  return payload;
 }
 
 export function evaluateSingleTestResult(
@@ -370,8 +375,13 @@ function killContainerBestEffort(dockerBin: string, containerName: string): Prom
   });
 }
 
-function isDockerInfrastructureError(err: ExecFileException, stderr: string): boolean {
+function isDockerInfrastructureError(
+  err: ExecFileException,
+  exitCode: number | null,
+  stderr: string,
+): boolean {
   if (err.code === 'ENOENT' || err.code === 'EACCES') return true;
+  if (exitCode === 125 || exitCode === 126 || exitCode === 127) return true;
   return /cannot connect to the docker daemon|is the docker daemon running|unable to find image|no such image|pull access denied|dockerdesktop|pipe\/docker_engine/i.test(
     `${err.message}\n${stderr}`,
   );
@@ -394,7 +404,7 @@ function createDefaultExecContainer(dockerBin: string): ExecContainerFn {
           if (error) {
             const exitCode = typeof error.code === 'number' ? error.code : null;
             void killContainerBestEffort(dockerBin, containerName).finally(() => {
-              if (isDockerInfrastructureError(error, stderr)) {
+              if (isDockerInfrastructureError(error, exitCode, stderr)) {
                 reject(
                   new Error(
                     `Docker grader infrastructure failure (wallMs=${wallMs}): ${error.message}${stderr ? `\n${stderr}` : ''}`,

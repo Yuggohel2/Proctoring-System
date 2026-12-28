@@ -236,6 +236,14 @@ describe('DockerEphemeralRunner pure helpers & security invariants', () => {
 
     const tooBig = 'x'.repeat(SCORING_CONFIG_V1.maxSourceCodeBytes + 1);
     expect(() => sanitizeHarnessPayload(tooBig, [])).toThrow(/exceeds/);
+
+    // Oversized aggregate stdin batch (> 2 MiB JSON payload) rejected cleanly before spawning Docker
+    const hugeBatch = Array.from({ length: 40 }, (_, i) => ({
+      id: `big-${i}`,
+      stdin: 'A'.repeat(60_000),
+      timeLimitMs: 1000,
+    }));
+    expect(() => sanitizeHarnessPayload('print(1)', hugeBatch)).toThrow(/Harness payload exceeds/);
   });
 
   it('truncates multi-byte UTF-8 safely without splitting characters', () => {

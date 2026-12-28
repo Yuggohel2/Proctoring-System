@@ -426,16 +426,21 @@ if (!dockerStatus.available && REQUIRE_DOCKER) {
             // Must be WA because container never saw secretExpected
             expect(isoSample[0]!.verdict).toBe('WA');
 
-            // 5b) Verify /tmp wipe (both sabotaged cwd and direct /tmp file) + os.killpg orphan reaping
+            // 5b) Verify /tmp wipe (nested chmod 000 dir + direct /tmp file + solution.py unlink attempt) + os.killpg orphan reaping
             const sabotageCode = [
               'import os, subprocess, sys, time',
               'mode = input().strip()',
               'if mode == "sabotage":',
-              '    os.makedirs("locked", exist_ok=True)',
-              '    open("locked/junk.txt", "w").write("x" * 1024)',
-              '    os.chmod("locked/junk.txt", 0o400)',
-              '    os.chmod("locked", 0o500)',
+              '    os.makedirs("locked/deep", exist_ok=True)',
+              '    open("locked/deep/junk.txt", "w").write("x" * 1024)',
+              '    os.chmod("locked/deep/junk.txt", 0o400)',
+              '    os.chmod("locked/deep", 0o000)',
+              '    os.chmod("locked", 0o000)',
               '    open("/tmp/direct_leak.txt", "w").write("leaked")',
+              '    try:',
+              '        os.unlink("/tmp/solution.py")',
+              '    except OSError:',
+              '        pass',
               '    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])',
               '    while True:',
               '        pass',
