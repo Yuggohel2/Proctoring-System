@@ -90,6 +90,12 @@ def _kill_process_group(pid: int) -> None:
         os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         pass
+    # Inside Docker, harness.py runs as PID 1; kill(-1) also reaps os.setsid()-escaped children.
+    if os.getpid() == 1:
+        try:
+            os.kill(-1, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
 
 
 def _reap_zombies() -> None:
@@ -104,33 +110,36 @@ def _reap_zombies() -> None:
 
 
 def _chmod_tree_writable(root: str) -> None:
-    """Recursively restore permissions on directories/files without following symlinks."""
-    if os.path.islink(root) or not os.path.exists(root):
-        return
-    if os.path.isdir(root):
-        try:
-            os.chmod(root, 0o700)
-        except OSError:
-            pass
-        try:
-            with os.scandir(root) as it:
-                for entry in it:
-                    if entry.is_symlink():
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        _chmod_tree_writable(entry.path)
-                    else:
-                        try:
-                            os.chmod(entry.path, 0o600)
-                        except OSError:
-                            pass
-        except OSError:
-            pass
-    else:
-        try:
-            os.chmod(root, 0o600)
-        except OSError:
-            pass
+    """Iteratively restore permissions on directories/files without following symlinks."""
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        if os.path.islink(current) or not os.path.exists(current):
+            continue
+        if os.path.isdir(current):
+            try:
+                os.chmod(current, 0o700)
+            except OSError:
+                pass
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            try:
+                                os.chmod(entry.path, 0o600)
+                            except OSError:
+                                pass
+            except OSError:
+                pass
+        else:
+            try:
+                os.chmod(current, 0o600)
+            except OSError:
+                pass
 
 
 def _rmtree_safe(target: str) -> None:
@@ -172,12 +181,16 @@ def _write_solution(source_code: str) -> None:
     encoded = source_code.encode("utf-8")
     if len(encoded) > MAX_CODE_BYTES:
         raise ValueError(f"sourceCode exceeds {MAX_CODE_BYTES} UTF-8 bytes")
-    if os.path.exists(SOLUTION_PATH):
-        try:
-            os.chmod(SOLUTION_PATH, 0o600)
-        except OSError:
-            pass
-        os.unlink(SOLUTION_PATH)
+    if os.path.lexists(SOLUTION_PATH):
+        if os.path.isdir(SOLUTION_PATH) and not os.path.islink(SOLUTION_PATH):
+            _rmtree_safe(SOLUTION_PATH)
+        else:
+            if not os.path.islink(SOLUTION_PATH):
+                try:
+                    os.chmod(SOLUTION_PATH, 0o600)
+                except OSError:
+                    pass
+            os.unlink(SOLUTION_PATH)
     with open(SOLUTION_PATH, "wb") as f:
         f.write(encoded)
     os.chmod(SOLUTION_PATH, 0o444)

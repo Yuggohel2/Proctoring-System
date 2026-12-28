@@ -24,7 +24,7 @@ const MAX_HARNESS_INPUTS = 50;
 const MAX_HARNESS_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const MIN_TEST_TIME_LIMIT_MS = 50;
 const MAX_TEST_TIME_LIMIT_MS = 10_000;
-const MAX_EXEC_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_EXEC_BUFFER_BYTES = 16 * 1024 * 1024;
 const STRICT_FLOAT_REGEX = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 export interface HarnessInputItem {
@@ -826,15 +826,18 @@ export class DockerEphemeralRunner implements CodeExecutionAdapter {
         runtimeMs: 0,
         stderrTruncated: message,
       });
-      return {
-        codingExecutionId: executionId,
-        passedTests: 0,
-        totalTests: hiddenTests.length,
-        weightedScore: 0,
-        verdict: 'ERR',
-        runtimeMs: 0,
-        stderrTruncated: message,
-      };
+      if (Buffer.byteLength(sourceCode, 'utf8') > SCORING_CONFIG_V1.maxSourceCodeBytes) {
+        return {
+          codingExecutionId: executionId,
+          passedTests: 0,
+          totalTests: hiddenTests.length,
+          weightedScore: 0,
+          verdict: 'ERR',
+          runtimeMs: 0,
+          stderrTruncated: message,
+        };
+      }
+      throw err;
     }
 
     this.insertQueuedExecution({
@@ -1088,7 +1091,18 @@ export class DockerEphemeralRunner implements CodeExecutionAdapter {
           recoveredCount++;
         }
       } catch {
-        // Isolate per-attempt failures so one stranded attempt does not block recovering others.
+        // Roll back to IN_PROGRESS so autoSubmitSweeper or student retry can recover once Docker returns.
+        sqlite
+          .transaction(() => {
+            sqlite
+              .prepare(
+                `UPDATE attempts
+                 SET status = 'IN_PROGRESS', submitted_at = NULL
+                 WHERE id = ? AND status = 'GRADING'`,
+              )
+              .run(att.id);
+          })
+          .immediate();
       }
     }
 

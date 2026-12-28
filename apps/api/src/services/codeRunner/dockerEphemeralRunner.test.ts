@@ -607,4 +607,94 @@ describe('DockerEphemeralRunner integration with real SQLite + multi-TLE partial
       sqlite.close();
     }
   });
+
+  it('rethrows oversized hidden-test batch configs instead of awarding 0, while returning ERR for oversized student code', async () => {
+    const { db, sqlite } = createSeededDb();
+    try {
+      const runner = createDockerEphemeralRunner({
+        db,
+        sqlite,
+        execContainerFn: async () => {
+          throw new Error('Should not spawn Docker for invalid payloads');
+        },
+      });
+
+      const oversizedTests = Array.from({ length: 40 }, (_, i) => ({
+        id: `big-${i}`,
+        stdin: 'A'.repeat(60_000),
+        expectedStdout: 'ok',
+        comparisonMode: 'EXACT_TRIM' as const,
+        timeLimitMs: 1000,
+        weight: 1,
+      }));
+      await expect(
+        runner.gradeHiddenTests({
+          attemptId: 'att-cr',
+          questionId: 'q-code-cr',
+          sourceCode: 'print(1)',
+          maxMarks: 10,
+          hiddenTests: oversizedTests,
+        }),
+      ).rejects.toThrow(/Harness payload exceeds/);
+
+      const oversizedCode = 'x'.repeat(SCORING_CONFIG_V1.maxSourceCodeBytes + 1);
+      const codeErr = await runner.gradeHiddenTests({
+        attemptId: 'att-cr',
+        questionId: 'q-code-cr',
+        sourceCode: oversizedCode,
+        maxMarks: 10,
+        hiddenTests: [
+          {
+            id: 'h1',
+            stdin: '',
+            expectedStdout: '1',
+            comparisonMode: 'EXACT_TRIM',
+            timeLimitMs: 1000,
+            weight: 1,
+          },
+        ],
+      });
+      expect(codeErr.verdict).toBe('ERR');
+      expect(codeErr.weightedScore).toBe(0);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('rolls back stranded GRADING attempt to IN_PROGRESS when Docker fails during recovery', async () => {
+    const { db, sqlite, now } = createSeededDb();
+    try {
+      db.update(attempts)
+        .set({ status: 'GRADING', submittedAt: now })
+        .where(eq(attempts.id, 'att-cr'))
+        .run();
+      db.insert(attemptAnswers)
+        .values({
+          id: 'ans-retry',
+          attemptId: 'att-cr',
+          questionId: 'q-code-cr',
+          responseJson: JSON.stringify({ sourceCode: 'print(1)' }),
+          clientRevision: 1,
+          autoScore: null,
+          updatedAt: now,
+        })
+        .run();
+
+      const brokenRunner = createDockerEphemeralRunner({
+        db,
+        sqlite,
+        execContainerFn: async () => {
+          throw new Error('Docker temporarily unavailable');
+        },
+      });
+      const recovered = await brokenRunner.recoverStrandedGradingJobs();
+      expect(recovered).toBe(0);
+
+      const att = db.select().from(attempts).where(eq(attempts.id, 'att-cr')).get()!;
+      expect(att.status).toBe('IN_PROGRESS');
+      expect(att.submittedAt).toBeNull();
+    } finally {
+      sqlite.close();
+    }
+  });
 });
