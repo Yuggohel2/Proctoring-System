@@ -1,0 +1,964 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Proctoring ML Output Checker — Live YuNet + SFace Demo</title>
+    <style>
+      :root {
+        --bg: #f7f5f0;
+        --paper: #ffffff;
+        --ink: #14161a;
+        --muted: #575d69;
+        --border: #14161a;
+        --accent: #1d4ed8;
+        --green-bg: #dcfce7;
+        --green-ink: #14532d;
+        --amber-bg: #fef3c7;
+        --amber-ink: #78350f;
+        --red-bg: #fee2e2;
+        --red-ink: #7f1d1d;
+        --shadow: 4px 4px 0px #14161a;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+        background: var(--bg);
+        color: var(--ink);
+        line-height: 1.45;
+      }
+
+      .tint-overlay {
+        position: fixed;
+        inset: 0;
+        background: rgb(255, 210, 110);
+        z-index: 9999;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        font-size: 1.25rem;
+        font-weight: 700;
+        color: #14161a;
+      }
+
+      .tint-overlay.active {
+        display: flex;
+      }
+
+      .shell {
+        max-width: 1200px;
+        margin: 0 auto;
+        padding: 20px 20px 40px;
+      }
+
+      header {
+        background: var(--paper);
+        border: 2px solid var(--border);
+        box-shadow: var(--shadow);
+        padding: 16px 20px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .title-block h1 {
+        margin: 0;
+        font-size: 1.35rem;
+        letter-spacing: -0.02em;
+      }
+
+      .title-block p {
+        margin: 4px 0 0;
+        color: var(--muted);
+        font-size: 0.88rem;
+      }
+
+      .status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 12px;
+        border: 2px solid var(--border);
+        background: var(--green-bg);
+        color: var(--green-ink);
+        font-weight: 700;
+        font-size: 0.82rem;
+      }
+
+      .status-pill.warn {
+        background: var(--amber-bg);
+        color: var(--amber-ink);
+      }
+
+      .dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: #16a34a;
+      }
+
+      .status-pill.warn .dot {
+        background: #d97706;
+      }
+
+      .presets-bar {
+        margin-top: 18px;
+        background: var(--paper);
+        border: 2px solid var(--border);
+        box-shadow: var(--shadow);
+        padding: 12px 16px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .presets-label {
+        font-size: 0.78rem;
+        font-weight: 800;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+        margin-right: 4px;
+      }
+
+      button,
+      .file-btn {
+        appearance: none;
+        border: 2px solid var(--border);
+        background: var(--paper);
+        color: var(--ink);
+        font-weight: 700;
+        font-size: 0.84rem;
+        padding: 8px 13px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        box-shadow: 2px 2px 0 var(--border);
+        transition: transform 0.08s ease, box-shadow 0.08s ease, background 0.1s ease;
+      }
+
+      button:hover,
+      .file-btn:hover {
+        background: #eef2ff;
+        transform: translate(-1px, -1px);
+        box-shadow: 3px 3px 0 var(--border);
+      }
+
+      button:active,
+      .file-btn:active {
+        transform: translate(1px, 1px);
+        box-shadow: 1px 1px 0 var(--border);
+      }
+
+      button.primary {
+        background: var(--accent);
+        color: #ffffff;
+      }
+
+      button.primary:hover {
+        background: #1e40af;
+      }
+
+      button.warn {
+        background: var(--amber-bg);
+        color: var(--amber-ink);
+      }
+
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+        transform: none;
+      }
+
+      input[type='file'] {
+        display: none;
+      }
+
+      .verdict-banner {
+        margin-top: 18px;
+        border: 2px solid var(--border);
+        box-shadow: var(--shadow);
+        padding: 16px 20px;
+        background: var(--paper);
+        display: grid;
+        grid-template-columns: 1.5fr 2fr;
+        gap: 18px;
+        align-items: center;
+      }
+
+      .verdict-banner.GREEN {
+        background: var(--green-bg);
+        color: var(--green-ink);
+      }
+
+      .verdict-banner.AMBER {
+        background: var(--amber-bg);
+        color: var(--amber-ink);
+      }
+
+      .verdict-banner.RED {
+        background: var(--red-bg);
+        color: var(--red-ink);
+      }
+
+      .verdict-badge {
+        font-size: 0.78rem;
+        font-weight: 800;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+      }
+
+      .verdict-title {
+        font-size: 1.55rem;
+        font-weight: 900;
+        margin: 2px 0 4px;
+      }
+
+      .verdict-explain {
+        margin: 0;
+        font-size: 0.9rem;
+      }
+
+      .metrics-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(110px, 1fr));
+        gap: 10px;
+      }
+
+      .metric-box {
+        background: #ffffff;
+        color: var(--ink);
+        border: 2px solid var(--border);
+        padding: 10px 12px;
+      }
+
+      .metric-label {
+        font-size: 0.72rem;
+        text-transform: uppercase;
+        font-weight: 800;
+        color: var(--muted);
+        letter-spacing: 0.04em;
+      }
+
+      .metric-val {
+        font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+        font-size: 1.3rem;
+        font-weight: 800;
+        margin-top: 3px;
+      }
+
+      .metric-sub {
+        font-size: 0.72rem;
+        color: var(--muted);
+        margin-top: 2px;
+      }
+
+      .meter-wrap {
+        margin-top: 14px;
+        background: var(--paper);
+        border: 2px solid var(--border);
+        box-shadow: var(--shadow);
+        padding: 12px 16px;
+      }
+
+      .meter-header {
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.8rem;
+        font-weight: 700;
+        margin-bottom: 8px;
+      }
+
+      .meter-track {
+        position: relative;
+        height: 18px;
+        border: 2px solid var(--border);
+        background: linear-gradient(
+          90deg,
+          #fecaca 0%,
+          #fecaca 25%,
+          #fde68a 25%,
+          #fde68a 36%,
+          #bbf7d0 36%,
+          #bbf7d0 100%
+        );
+      }
+
+      .meter-marker {
+        position: absolute;
+        top: -4px;
+        bottom: -4px;
+        width: 5px;
+        background: #14161a;
+        transform: translateX(-50%);
+        transition: left 0.25s ease;
+      }
+
+      .meter-ticks {
+        position: relative;
+        height: 18px;
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 0.72rem;
+        color: var(--muted);
+        margin-top: 4px;
+      }
+
+      .tick {
+        position: absolute;
+        transform: translateX(-50%);
+      }
+
+      .stage {
+        margin-top: 18px;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 18px;
+      }
+
+      .panel {
+        background: var(--paper);
+        border: 2px solid var(--border);
+        box-shadow: var(--shadow);
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .panel-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .panel-head h2 {
+        margin: 0;
+        font-size: 1.02rem;
+      }
+
+      .tag {
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 0.75rem;
+        font-weight: 700;
+        padding: 3px 8px;
+        border: 1.5px solid var(--border);
+        background: #f3f4f6;
+      }
+
+      .canvas-wrap {
+        position: relative;
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        background: #eceae4;
+        border: 2px solid var(--border);
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .canvas-wrap canvas,
+      .canvas-wrap video {
+        max-width: 100%;
+        max-height: 100%;
+        object-fit: contain;
+        display: block;
+      }
+
+      .canvas-wrap video {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: none;
+      }
+
+      .canvas-wrap video.active {
+        display: block;
+      }
+
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      .liveness-box {
+        margin-top: 18px;
+        background: var(--paper);
+        border: 2px solid var(--border);
+        box-shadow: var(--shadow);
+        padding: 14px 18px;
+        display: none;
+      }
+
+      .liveness-box.visible {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      details.inspector {
+        margin-top: 18px;
+        background: var(--paper);
+        border: 2px solid var(--border);
+        box-shadow: var(--shadow);
+        padding: 12px 16px;
+      }
+
+      details.inspector summary {
+        cursor: pointer;
+        font-weight: 800;
+        font-size: 0.9rem;
+      }
+
+      pre.mono-dump {
+        margin: 12px 0 0;
+        padding: 12px;
+        background: #14161a;
+        color: #f3f4f6;
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 0.78rem;
+        overflow-x: auto;
+        border: 2px solid var(--border);
+      }
+
+      .legend {
+        font-size: 0.78rem;
+        color: var(--muted);
+      }
+
+      @media (max-width: 900px) {
+        .verdict-banner,
+        .stage {
+          grid-template-columns: 1fr;
+        }
+        .metrics-grid {
+          grid-template-columns: repeat(2, 1fr);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="tintOverlay" class="tint-overlay">
+      Capturing Screen-Luminance Anti-Spoof Reflection Frame...
+    </div>
+
+    <div class="shell">
+      <header>
+        <div class="title-block">
+          <h1>Server-Side ML Proctoring Output Checker</h1>
+          <p>
+            Real local <strong>YuNet 12-Tensor Face Detector</strong> +
+            <strong>SFace INT8 128-D Recognizer</strong> (ONNX Runtime Node — Zero Cloud APIs, Zero Mocks)
+          </p>
+        </div>
+        <div class="status-pill" id="modelStatus">
+          <span class="dot"></span>
+          <span id="modelStatusText">Loading ONNX model info...</span>
+        </div>
+      </header>
+
+      <section class="presets-bar">
+        <span class="presets-label">1-Click Live Scenarios:</span>
+        <button id="btnPresetSame" class="primary">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>
+          1. Same Person (PASS)
+        </button>
+        <button id="btnPresetDiff">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          2. Proxy / Imposter (RED)
+        </button>
+        <button id="btnPresetMulti">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          3. Two People on Camera (REJECT)
+        </button>
+        <button id="btnPresetSpoof" class="warn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          4. Static Photo Spoof (Liveness)
+        </button>
+        <button id="btnRunVerify" style="margin-left: auto">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+          Re-Run Model
+        </button>
+      </section>
+
+      <section id="verdictBanner" class="verdict-banner">
+        <div>
+          <div class="verdict-badge" id="verdictBadge">READY</div>
+          <div class="verdict-title" id="verdictTitle">Select a Scenario or Start Webcam</div>
+          <p class="verdict-explain" id="verdictExplain">
+            Click any preset above or upload/capture two photos to run live YuNet + SFace ONNX inference.
+          </p>
+        </div>
+        <div class="metrics-grid">
+          <div class="metric-box">
+            <div class="metric-label">SFace Cosine</div>
+            <div class="metric-val" id="mCosine">--</div>
+            <div class="metric-sub">Verified &ge; 0.36</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Faces Found</div>
+            <div class="metric-val" id="mFaces">--</div>
+            <div class="metric-sub">Required: exactly 1</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Mean Luma</div>
+            <div class="metric-val" id="mLuma">--</div>
+            <div class="metric-sub" id="mLumaSub">&lt; 140: Tint check on</div>
+          </div>
+          <div class="metric-box">
+            <div class="metric-label">Latency</div>
+            <div class="metric-val" id="mLatency">--</div>
+            <div class="metric-sub">CPU ONNX Runtime</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="meter-wrap">
+        <div class="meter-header">
+          <span>SFace Cosine Decision Scale (RED &lt; 0.25 | AMBER 0.25-0.36 | VERIFIED &ge; 0.36)</span>
+          <span id="meterReading">Score: --</span>
+        </div>
+        <div class="meter-track">
+          <div id="meterMarker" class="meter-marker" style="left: 0%; display: none"></div>
+        </div>
+        <div class="meter-ticks">
+          <span class="tick" style="left: 0%">0.00</span>
+          <span class="tick" style="left: 25%">0.25 (AMBER)</span>
+          <span class="tick" style="left: 36%">0.36 (PASS)</span>
+          <span class="tick" style="left: 70%">0.70</span>
+          <span class="tick" style="left: 100%">1.00</span>
+        </div>
+      </section>
+
+      <section id="livenessBox" class="liveness-box">
+        <div>
+          <strong id="livenessTitle">Screen-Luminance Anti-Spoof Result</strong>
+          <div id="livenessDetail" class="legend"></div>
+        </div>
+        <div class="tag" id="livenessTag">--</div>
+      </section>
+
+      <section class="stage">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>1. Reference ERP ID Photo</h2>
+            <span class="tag" id="refTag">Waiting...</span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="refCanvas"></canvas>
+          </div>
+          <div class="controls">
+            <label class="file-btn">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              Upload ID Photo
+              <input id="refFile" type="file" accept="image/*" />
+            </label>
+            <button id="btnSnapRef">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
+              Enroll My Face (Webcam)
+            </button>
+          </div>
+          <div class="legend">
+            Embedding is computed on-the-fly during enrollment and never stored permanently in the users table (DPDP compliant).
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>2. Live Candidate Webcam / Test Frame</h2>
+            <span class="tag" id="liveTag">Waiting...</span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="liveCanvas"></canvas>
+            <video id="webcamVideo" autoplay playsinline muted></video>
+          </div>
+          <div class="controls">
+            <button id="btnToggleCam">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+              Start Webcam
+            </button>
+            <button id="btnSnapLive" class="primary" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/></svg>
+              Capture &amp; Verify
+            </button>
+            <button id="btnLiveTint" class="warn" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2"/></svg>
+              Live Anti-Spoof Flash
+            </button>
+            <label class="file-btn">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              Upload Frame
+              <input id="liveFile" type="file" accept="image/*" />
+            </label>
+          </div>
+          <div class="legend">
+            Green box = 1 valid face + 5 Umeyama landmarks (eyes, nose, mouth). Red boxes = multi-face HARD violation.
+          </div>
+        </div>
+      </section>
+
+      <details class="inspector">
+        <summary>Technical ML Pipeline Inspector (Model SHA-256, YuNet Landmarks &amp; 128-D SFace Embedding)</summary>
+        <pre id="techDump" class="mono-dump">Run a verification to inspect live ONNX model outputs...</pre>
+      </details>
+    </div>
+
+    <script>
+      const state = {
+        refDataUrl: null,
+        liveDataUrl: null,
+        stream: null,
+        modelInfo: null,
+      };
+
+      const el = (id) => document.getElementById(id);
+
+      async function blobToDataUrl(blob) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = reject;
+          reader.readAsDataURL(blob);
+        });
+      }
+
+      async function fetchFixtureDataUrl(name) {
+        const res = await fetch('/api/fixtures/' + encodeURIComponent(name));
+        if (!res.ok) throw new Error('Fixture not found: ' + name);
+        return blobToDataUrl(await res.blob());
+      }
+
+      function drawAnnotatedImage(canvas, dataUrl, faces) {
+        return new Promise((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0);
+
+            const isMulti = faces.length > 1;
+            const strokeColor = isMulti ? '#dc2626' : '#16a34a';
+            const lineWidth = Math.max(2, Math.round(canvas.width / 160));
+
+            for (const face of faces) {
+              const { x, y, width, height } = face.bbox;
+              ctx.strokeStyle = strokeColor;
+              ctx.lineWidth = lineWidth;
+              ctx.strokeRect(x, y, width, height);
+
+              const label = `Face ${(face.score * 100).toFixed(1)}%`;
+              ctx.font = `700 ${Math.max(12, Math.round(canvas.width / 36))}px ui-monospace, Consolas, monospace`;
+              const tw = ctx.measureText(label).width + 10;
+              const th = Math.max(18, Math.round(canvas.width / 26));
+              ctx.fillStyle = strokeColor;
+              ctx.fillRect(x, Math.max(0, y - th), tw, th);
+              ctx.fillStyle = '#ffffff';
+              ctx.fillText(label, x + 5, Math.max(th - 5, y - 5));
+
+              const kpRadius = Math.max(3, Math.round(canvas.width / 130));
+              for (const kp of face.keypoints) {
+                ctx.beginPath();
+                ctx.arc(kp.x, kp.y, kpRadius, 0, Math.PI * 2);
+                ctx.fillStyle = '#facc15';
+                ctx.fill();
+                ctx.strokeStyle = '#14161a';
+                ctx.lineWidth = 1.5;
+                ctx.stroke();
+              }
+            }
+            resolve();
+          };
+          img.src = dataUrl;
+        });
+      }
+
+      async function runVerify(tintOverride = null) {
+        if (!state.refDataUrl || !state.liveDataUrl) return;
+        const banner = el('verdictBanner');
+        banner.className = 'verdict-banner';
+        el('verdictBadge').textContent = 'RUNNING ONNX INFERENCE...';
+        el('verdictTitle').textContent = 'Analyzing with YuNet + SFace...';
+        el('verdictExplain').textContent = 'Executing real server-side neural networks in onnxruntime-node...';
+
+        const res = await fetch('/api/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            referenceImageBase64: state.refDataUrl,
+            liveImageBase64: state.liveDataUrl,
+            tintImageBase64: tintOverride ?? undefined,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          banner.className = 'verdict-banner RED';
+          el('verdictBadge').textContent = 'ERROR';
+          el('verdictTitle').textContent = 'Verification Failed';
+          el('verdictExplain').textContent = data.error || 'Unknown error';
+          return;
+        }
+
+        el('webcamVideo').classList.remove('active');
+
+        await Promise.all([
+          drawAnnotatedImage(el('refCanvas'), data.reference.normalizedWebpDataUrl, data.reference.faces),
+          drawAnnotatedImage(el('liveCanvas'), data.live.normalizedWebpDataUrl, data.live.faces),
+        ]);
+
+        el('refTag').textContent = `${data.reference.faceCount} face | ${data.reference.width}x${data.reference.height}`;
+        el('liveTag').textContent = `${data.live.faceCount} face(s) | ${data.live.width}x${data.live.height}`;
+
+        banner.className = 'verdict-banner ' + data.triageBucket;
+        el('verdictBadge').textContent = `TRIAGE BUCKET: ${data.triageBucket} | BAND: ${data.band}`;
+        const titles = {
+          VERIFIED: 'IDENTITY VERIFIED (PASS)',
+          LOW_CONFIDENCE_AMBER: 'LOW CONFIDENCE MATCH (AMBER REVIEW)',
+          MISMATCH_HARD: 'PROXY / IMPOSTER DETECTED (RED)',
+          INVALID_FACE_COUNT:
+            data.serverFaceCount === 0
+              ? 'NO FACE DETECTED (REJECTED)'
+              : `MULTIPLE FACES DETECTED: ${data.serverFaceCount} (RED)`,
+        };
+        el('verdictTitle').textContent = titles[data.band] || data.band;
+        el('verdictExplain').textContent = data.explanation;
+
+        el('mCosine').textContent =
+          data.cosineSimilarity !== null ? data.cosineSimilarity.toFixed(4) : 'N/A';
+        el('mFaces').textContent = String(data.serverFaceCount);
+        el('mLuma').textContent = String(data.serverMeanLuma);
+        el('mLumaSub').textContent = data.luminanceCheckEligible
+          ? '< 140: Tint liveness ON'
+          : '>= 140: Bright room';
+        el('mLatency').textContent = `${data.inferenceMs} ms`;
+
+        const marker = el('meterMarker');
+        if (data.cosineSimilarity !== null) {
+          const pct = Math.max(0, Math.min(100, data.cosineSimilarity * 100));
+          marker.style.left = `${pct}%`;
+          marker.style.display = 'block';
+          el('meterReading').textContent = `Score: ${data.cosineSimilarity.toFixed(4)}`;
+        } else {
+          marker.style.display = 'none';
+          el('meterReading').textContent = 'Score: N/A (Invalid face count)';
+        }
+
+        const lBox = el('livenessBox');
+        if (data.liveness) {
+          lBox.classList.add('visible');
+          el('livenessTitle').textContent = data.liveness.spoofFlagged
+            ? 'SCREEN_LUMINANCE Anti-Spoof: STATIC PHOTO / LOW DELTA FLAGGED'
+            : 'SCREEN_LUMINANCE Anti-Spoof: LIVE FACE REFLECTION CONFIRMED';
+          el('livenessDetail').textContent =
+            `Face Delta Luma: ${data.liveness.livenessDeltaFace} | Background Delta Luma: ${data.liveness.livenessDeltaBg} | Reasons: ${
+              data.liveness.reasons.length ? data.liveness.reasons.join(', ') : 'none (PASS)'
+            }`;
+          el('livenessTag').textContent = data.liveness.spoofFlagged ? 'FLAGGED (AMBER)' : 'LIVE PASS';
+          el('livenessTag').style.background = data.liveness.spoofFlagged ? '#fef3c7' : '#dcfce7';
+        } else {
+          lBox.classList.remove('visible');
+        }
+
+        el('techDump').textContent = JSON.stringify(
+          {
+            models: state.modelInfo?.models,
+            inferenceMs: data.inferenceMs,
+            band: data.band,
+            triageBucket: data.triageBucket,
+            cosineSimilarity: data.cosineSimilarity,
+            serverFaceCount: data.serverFaceCount,
+            serverMeanLuma: data.serverMeanLuma,
+            liveFaces: data.live.faces,
+            sfaceEmbeddingFirst12Of128Dims: data.embeddingPreview,
+            liveness: data.liveness,
+            dpdpPrivacy: 'Computed on-the-fly in memory; zero permanent biometrics saved to users table.',
+          },
+          null,
+          2,
+        );
+      }
+
+      async function startWebcam() {
+        if (state.stream) return true;
+        try {
+          state.stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+            audio: false,
+          });
+          const video = el('webcamVideo');
+          video.srcObject = state.stream;
+          video.classList.add('active');
+          el('btnToggleCam').textContent = 'Stop Webcam';
+          el('btnSnapLive').disabled = false;
+          el('btnLiveTint').disabled = false;
+          el('liveTag').textContent = 'Webcam LIVE';
+          return true;
+        } catch (err) {
+          alert('Webcam error: ' + (err.message || err));
+          return false;
+        }
+      }
+
+      function stopWebcam() {
+        if (!state.stream) return;
+        for (const track of state.stream.getTracks()) track.stop();
+        state.stream = null;
+        const video = el('webcamVideo');
+        video.srcObject = null;
+        video.classList.remove('active');
+        el('btnToggleCam').textContent = 'Start Webcam';
+        el('btnSnapLive').disabled = true;
+        el('btnLiveTint').disabled = true;
+      }
+
+      function captureWebcamFrame() {
+        const video = el('webcamVideo');
+        const c = document.createElement('canvas');
+        c.width = video.videoWidth || 640;
+        c.height = video.videoHeight || 480;
+        c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+        return c.toDataURL('image/webp', 0.85);
+      }
+
+      el('btnToggleCam').addEventListener('click', () => {
+        if (state.stream) stopWebcam();
+        else startWebcam();
+      });
+
+      el('btnSnapRef').addEventListener('click', async () => {
+        const ok = await startWebcam();
+        if (!ok) return;
+        await new Promise((r) => setTimeout(r, 400));
+        state.refDataUrl = captureWebcamFrame();
+        await drawAnnotatedImage(el('refCanvas'), state.refDataUrl, []);
+        el('refTag').textContent = 'Captured from Webcam';
+        if (state.liveDataUrl) await runVerify();
+      });
+
+      el('btnSnapLive').addEventListener('click', async () => {
+        if (!state.stream) return;
+        state.liveDataUrl = captureWebcamFrame();
+        await runVerify();
+      });
+
+      el('btnLiveTint').addEventListener('click', async () => {
+        if (!state.stream) return;
+        const beforeFrame = captureWebcamFrame();
+        const overlay = el('tintOverlay');
+        overlay.classList.add('active');
+        await new Promise((r) => setTimeout(r, 380));
+        const duringFrame = captureWebcamFrame();
+        overlay.classList.remove('active');
+        state.liveDataUrl = beforeFrame;
+        await runVerify(duringFrame);
+      });
+
+      el('refFile').addEventListener('change', async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        state.refDataUrl = await blobToDataUrl(file);
+        await drawAnnotatedImage(el('refCanvas'), state.refDataUrl, []);
+        el('refTag').textContent = file.name;
+        if (state.liveDataUrl) await runVerify();
+      });
+
+      el('liveFile').addEventListener('change', async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        stopWebcam();
+        state.liveDataUrl = await blobToDataUrl(file);
+        await drawAnnotatedImage(el('liveCanvas'), state.liveDataUrl, []);
+        el('liveTag').textContent = file.name;
+        if (state.refDataUrl) await runVerify();
+      });
+
+      el('btnPresetSame').addEventListener('click', async () => {
+        stopWebcam();
+        state.refDataUrl = await fetchFixtureDataUrl('personA_1.webp');
+        state.liveDataUrl = await fetchFixtureDataUrl('personA_2.webp');
+        await runVerify();
+      });
+
+      el('btnPresetDiff').addEventListener('click', async () => {
+        stopWebcam();
+        state.refDataUrl = await fetchFixtureDataUrl('personA_1.webp');
+        state.liveDataUrl = await fetchFixtureDataUrl('personB_1.webp');
+        await runVerify();
+      });
+
+      el('btnPresetMulti').addEventListener('click', async () => {
+        stopWebcam();
+        state.refDataUrl = await fetchFixtureDataUrl('personA_1.webp');
+        state.liveDataUrl = await fetchFixtureDataUrl('multi_face.webp');
+        await runVerify();
+      });
+
+      el('btnPresetSpoof').addEventListener('click', async () => {
+        stopWebcam();
+        state.refDataUrl = await fetchFixtureDataUrl('personA_1.webp');
+        state.liveDataUrl = await fetchFixtureDataUrl('personA_2.webp');
+        await runVerify(state.liveDataUrl);
+      });
+
+      el('btnRunVerify').addEventListener('click', () => runVerify());
+
+      async function boot() {
+        const res = await fetch('/api/info');
+        state.modelInfo = await res.json();
+        const fixtures = new Set(state.modelInfo.fixtures || []);
+
+        if (!state.modelInfo.modelsReady) {
+          el('modelStatus').classList.add('warn');
+          el('modelStatusText').textContent = 'Models missing — run pnpm setup:models';
+          el('verdictBanner').className = 'verdict-banner AMBER';
+          el('verdictBadge').textContent = 'SETUP REQUIRED';
+          el('verdictTitle').textContent = 'Download ONNX Models First';
+          el('verdictExplain').textContent =
+            'Run "pnpm setup:models" in the repo root, then refresh this page.';
+          return;
+        }
+
+        el('modelStatusText').textContent = 'YuNet + SFace INT8 ONNX Ready (100% Local)';
+
+        const hasSame = fixtures.has('personA_1.webp') && fixtures.has('personA_2.webp');
+        const hasDiff = fixtures.has('personA_1.webp') && fixtures.has('personB_1.webp');
+        const hasMulti = fixtures.has('personA_1.webp') && fixtures.has('multi_face.webp');
+
+        el('btnPresetSame').disabled = !hasSame;
+        el('btnPresetSpoof').disabled = !hasSame;
+        el('btnPresetDiff').disabled = !hasDiff;
+        el('btnPresetMulti').disabled = !hasMulti;
+
+        if (hasSame) {
+          state.refDataUrl = await fetchFixtureDataUrl('personA_1.webp');
+          state.liveDataUrl = await fetchFixtureDataUrl('personA_2.webp');
+          await runVerify();
+        } else {
+          el('verdictTitle').textContent = 'Ready — Upload Photos or Start Webcam';
+          el('verdictExplain').textContent =
+            'Sample portrait fixtures were not found in data/fixtures/. Use Webcam or Upload buttons below to test live!';
+        }
+      }
+
+      boot().catch((err) => {
+        el('modelStatus').classList.add('warn');
+        el('modelStatusText').textContent = 'Startup error: ' + err.message;
+      });
+    </script>
+  </body>
+</html>
